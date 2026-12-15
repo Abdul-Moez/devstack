@@ -38,6 +38,19 @@
     ProxyPass / {{ s.proxy }}/
     ProxyPassReverse / {{ s.proxy }}/
 {% endif %}
+{% if s.pool %}
+    # This site runs on its own PHP version ("php" in usr/sites.json), in its own php-cgi pool.
+    <IfModule proxy_fcgi_module>
+        <FilesMatch "\.php$">
+            <If "-f %{REQUEST_FILENAME}">
+                SetHandler "proxy:balancer://{{ s.pool }}/"
+            </If>
+        </FilesMatch>
+    </IfModule>
+{% endif %}
+{% for e in s.env %}
+    SetEnv {{ e[0] }} "{{ e[1] }}"
+{% endfor %}
 {% endmacro %}
 
 <VirtualHost *:{{ ports.http }}>
@@ -54,7 +67,7 @@
 {% endif %}
 {% for s in sites %}
 
-<VirtualHost *:{{ ports.http }}>
+<VirtualHost *:{{ ports.http }}{% if s.port %} *:{{ s.port }}{% endif %}>
 {{ site(s, "http") }}
 </VirtualHost>
 {% if s.ssl %}

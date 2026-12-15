@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use regex::Regex;
 
 use crate::core::App;
 use crate::util::{timestamp, IS_WIN};
@@ -36,18 +35,38 @@ fn system_hosts_path() -> PathBuf {
 /// The elevated helper refuses anything else, so a tampered staging file can't point real
 /// domains at another address.
 pub fn block_is_safe(text: &str) -> bool {
+    // A lone carriage return inside the block can't hide a second entry: `lines()` only
+    // splits on \n, so such a line fails the entry check below. Outside the block the text is
+    // the user's own (a stray \r there must not block every update) and `apply_staged`
+    // compares it byte for byte with the real file.
     let mut inside = false;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
-        if line.starts_with(BEGIN) {
+        if is_begin(line) {
+            if inside {
+                return false;
+            }
             inside = true;
-        } else if line.starts_with(END) {
+        } else if line == END {
             inside = false;
         } else if inside && !line.strip_prefix("127.0.0.1 ").is_some_and(crate::sites::valid_host) {
             return false;
         }
     }
     !inside
+}
+
+/// The first line of devstack's block, as `build_block` writes it.
+fn begin_line() -> String {
+    format!("{BEGIN} (managed automatically; edits inside this block are overwritten)")
+}
+
+fn is_begin(line: &str) -> bool {
+    line == BEGIN || line == begin_line()
+}
+
+fn is_entry(line: &str) -> bool {
+    line.strip_prefix("127.0.0.1 ").is_some_and(crate::sites::valid_host)
 }
 
 /// Read with line endings normalized to \n.
@@ -69,15 +88,48 @@ pub fn build_block(hosts: &[String]) -> String {
     let mut sorted: Vec<&String> = hosts.iter().collect();
     sorted.sort();
     sorted.dedup();
-    let mut lines = vec![format!("{BEGIN} (managed automatically; edits inside this block are overwritten)")];
+    let mut lines = vec![begin_line()];
     lines.extend(sorted.iter().map(|h| format!("127.0.0.1 {h}")));
     lines.push(END.to_string());
     lines.join("\n")
 }
 
+/// The text without devstack's blocks (and the blank lines right before them). A block runs
+/// from a BEGIN line to the next END line. A BEGIN with no END before the next BEGIN (or the
+/// end of the file) loses only itself and the `127.0.0.1 <host>` lines right under it, so
+/// a broken block never takes the user's own lines with it.
+fn strip_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut kept: Vec<&str> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r');
+        // Only the exact marker lines devstack writes: a user's own comment that merely starts
+        // like one is theirs and stays.
+        if is_begin(line) {
+            while kept.last().is_some_and(|l| l.trim().is_empty()) {
+                kept.pop();
+            }
+            let end = lines[i + 1..].iter().map(|l| l.trim_end_matches('\r')).take_while(|l| !is_begin(l)).position(|l| l == END);
+            i += 1;
+            match end {
+                Some(n) => i += n + 1,
+                None => {
+                    while i < lines.len() && is_entry(lines[i].trim_end_matches('\r')) {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        kept.push(lines[i]);
+        i += 1;
+    }
+    kept.join("\n")
+}
+
 pub fn with_block(text: &str, block: &str) -> String {
-    let re = Regex::new(&format!(r"(?ms)\n*^{}.*?^{}[^\n]*\n?", regex::escape(BEGIN), regex::escape(END))).unwrap();
-    let replaced = re.replace_all(text, "\n");
+    let replaced = strip_blocks(text);
     let base = replaced.trim_end_matches('\n');
     if block.is_empty() {
         return format!("{base}\n");

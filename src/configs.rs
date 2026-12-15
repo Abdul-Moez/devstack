@@ -151,6 +151,50 @@ fn one_line(v: Value) -> Value {
     }
 }
 
+/// A PHP size ("512M", "1G", "128K", "1048576", or -1 for no limit). Sizes also reach Nginx
+/// (`client_max_body_size`), where anything else could add config text.
+pub fn valid_size(s: &str) -> bool {
+    let s = s.trim();
+    s == "-1" || (!s.is_empty() && s.len() <= 12 && {
+        let digits = s.trim_end_matches(['K', 'M', 'G', 'k', 'm', 'g']);
+        !digits.is_empty() && digits.len() + 1 >= s.len() && digits.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// The php settings for the templates: one line each, sizes checked (an invalid size falls
+/// back to the default), max_execution_time a number.
+fn php_settings(app: &App) -> Value {
+    let defaults = crate::settings::defaults();
+    let mut php = one_line(app.settings.get("php"));
+    if let Some(o) = php.as_object_mut() {
+        for k in ["memory_limit", "upload_max_filesize", "post_max_size"] {
+            let ok = o.get(k).and_then(Value::as_str).is_some_and(valid_size);
+            if !ok {
+                o.insert(k.into(), defaults["php"][k].clone());
+            }
+        }
+        let secs = app.settings.u64("php.max_execution_time", 300);
+        o.insert("max_execution_time".into(), json!(secs));
+        let tz = o.get("timezone").and_then(Value::as_str).unwrap_or("UTC").to_string();
+        let tz_ok = !tz.is_empty() && tz.len() <= 64 && tz.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'));
+        o.insert("timezone".into(), json!(if tz_ok { tz } else { "UTC".to_string() }));
+    }
+    php
+}
+
+/// What php.ini needs to know about one PHP version.
+fn php_version_context(app: &App, v: &Version) -> Value {
+    let (exts, zend) = php_extension_lines(app, v);
+    json!({
+        "php_ext_dll": v.key() < vec![7, 2],
+        "php_modern_precision": v.key() >= vec![7, 1],
+        "php_dir": fwd(&v.path),
+        "php_ini_dir": fwd(php_ini_dir(app, v)),
+        "php_extensions": exts,
+        "php_zend_extensions": zend,
+    })
+}
+
 /// This computer's name, if it is a plain host name: the catch-all site answers to it too, so
 /// http://my-pc/ works from the network. A website can't claim that name for itself.
 fn computer_name() -> String {
@@ -181,6 +225,10 @@ pub fn context(app: &App, sites: &[Site]) -> Result<Value> {
         None => vec![],
     };
     let cacert = p.ssl.join("cacert.pem");
+    let pools = crate::services::extra_pools(app, sites);
+    let pool_of = |s: &Site| -> String {
+        s.php.as_deref().and_then(|pin| pools.iter().find(|p| p.version.name == pin)).map(|p| p.slug.clone()).unwrap_or_default()
+    };
     Ok(json!({
         "root": fwd(&p.root), "www": fwd(&p.www), "etc": fwd(&p.etc), "logs": fwd(&p.logs),
         "tmp": fwd(&p.tmp), "data": fwd(&p.data), "usr": fwd(&p.usr), "ssl_dir": fwd(&p.ssl),
@@ -197,14 +245,28 @@ pub fn context(app: &App, sites: &[Site]) -> Result<Value> {
             "name": x.name, "host": x.host, "aliases": x.aliases, "docroot": fwd(&x.docroot),
             "ssl": x.ssl, "cert": x.cert, "key": x.key,
             "proxy": x.proxy.map(|p| format!("http://127.0.0.1:{p}")).unwrap_or_default(),
+            // The extra PHP pool this site runs on ("" = the main PHP), and its environment
+            // values (validated by sites::env_problem: no quotes, backslashes, $ or %).
+            "pool": pool_of(x),
+            // The site's own network port (0 = none): served there on every interface.
+            "port": x.port.unwrap_or(0),
+            "env": x.env.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "php": one_line(s.get("php")),
+        "php_pools": pools.iter().filter(|p| !p.ports.is_empty()).map(|p| json!({"slug": p.slug, "ports": p.ports})).collect::<Vec<_>>(),
+        "site_ports": sites.iter().filter_map(|x| x.port).collect::<Vec<_>>(),
+        "php": php_settings(app),
+        // Nginx's limit for a request body: PHP's "-1" (no limit) is "0" there.
+        "nginx_body_size": match s.str("php.upload_max_filesize").trim() {
+            "-1" => "0".to_string(),
+            v if valid_size(v) => v.to_string(),
+            _ => "256M".to_string(),
+        },
         // PHP 7.0/7.1 only understand "extension=php_curl.dll", not "extension=curl".
         "php_ext_dll": php.as_ref().is_some_and(|v| v.key() < vec![7, 2]),
         // serialize_precision = -1 exists since PHP 7.1.
         "php_modern_precision": php.as_ref().is_none_or(|v| v.key() >= vec![7, 1]),
         "php_ports": php_pool_ports(app),
-        "hostname_template": s.str("hostname_template"),
+        "hostname_template": app.hostname_template(),
         "cacert": if cacert.exists() { fwd(&cacert) } else { String::new() },
         "mailpit_smtp": s.port("mailpit_smtp"),
         "mailpit_ui": s.port("mailpit_ui"),
@@ -241,6 +303,7 @@ pub fn outputs(app: &App) -> Vec<(&'static str, &'static str, PathBuf)> {
     if let Some(php) = app.active("php") {
         out.push(("php", "php/php.ini.j2", php_ini_dir(app, &php).join("php.ini")));
     }
+    // The extra pools' php.ini files are rendered separately (`generate`), one per version.
     if app.active("mysql").is_some() {
         out.push(("mysql", "mysql/my.ini.j2", p.etc.join("mysql").join("my.ini")));
         out.push(("mysql-client", "mysql/client.cnf.j2", p.etc.join("mysql").join("client.cnf")));
@@ -266,6 +329,22 @@ pub fn generate(app: &App, sites: &[Site]) -> Result<HashSet<String>> {
             .with_context(|| format!("rendering {template}"))?;
         if write_if_changed(&target, &text)? {
             changed.insert(sid.to_string());
+        }
+    }
+    // Every extra pool runs its own version with that version's php.ini (extensions are per
+    // series, PHP 7.0/7.1 need full DLL names, ...). Changed ids are "php:<version>".
+    let main = app.active("php").map(|v| v.name);
+    for pool in crate::services::extra_pools(app, sites) {
+        if Some(&pool.version.name) == main.as_ref() {
+            continue;
+        }
+        let mut c = ctx.clone();
+        if let (Some(obj), Value::Object(extra)) = (c.as_object_mut(), php_version_context(app, &pool.version)) {
+            obj.extend(extra);
+        }
+        let text = env.get_template("php/php.ini.j2").and_then(|t| t.render(&c)).context("rendering php/php.ini.j2")?;
+        if write_if_changed(&php_ini_dir(app, &pool.version).join("php.ini"), &text)? {
+            changed.insert(format!("php:{}", pool.version.name));
         }
     }
     if changed.contains("php") && php_apache_module(app, None).is_some() {

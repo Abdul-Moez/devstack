@@ -78,6 +78,11 @@ impl Paths {
             fs::create_dir_all(self.usr.join(d))?;
         }
         fs::create_dir_all(self.tmp.join("phpmyadmin"))?;
+        // php.ini points sessions and uploads here. PHP inside Apache (the default) never runs
+        // the php-cgi pool's prepare step, so they have to exist from the start.
+        for d in ["sessions", "uploads"] {
+            fs::create_dir_all(self.tmp.join("php").join(d))?;
+        }
         let starters = [
             ("php.ini", "; Your php.ini additions. Appended to every generated php.ini.\n"),
             ("my.ini", "# Your MySQL [mysqld] additions. Appended to the generated my.ini.\n"),

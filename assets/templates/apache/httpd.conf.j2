@@ -7,6 +7,10 @@ Listen {{ bind }}{{ ports.http }}
 {% if ssl %}
 Listen {{ bind }}{{ ports.https }}
 {% endif %}
+{% for p in site_ports %}
+# A site's own network port ("port" in usr/sites.json): open to the network on purpose.
+Listen {{ p }}
+{% endfor %}
 
 {% for m in apache_modules %}
 LoadModule {{ m }}_module modules/mod_{{ m }}.so
@@ -58,8 +62,16 @@ DirectoryIndex index.php index.html index.htm /__devstack/index.php
     Require all denied
 </Files>
 
-# Never serve dotfiles and dot-folders (.env, .git, ...), except .well-known.
+# Never serve dotfiles and dot-folders (.env, .git, ...), except .well-known. The redirect
+# looks at the URL; the two blocks below look at the file itself, so another spelling of the
+# same file (a Windows short name such as ENV~1) is refused too.
 RedirectMatch 404 "/\.(?!well-known)"
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+<DirectoryMatch "/\.(?!well-known)">
+    Require all denied
+</DirectoryMatch>
 
 {% if php_apache_module %}
 # PHP runs inside Apache (thread-safe PHP build). Its folder is put on Apache's PATH so
@@ -69,15 +81,18 @@ PHPIniDir "{{ php_ini_dir }}"
 <FilesMatch "\.php$">
     SetHandler application/x-httpd-php
 </FilesMatch>
-{% elif php_dir %}
-# Non-thread-safe PHP builds have no Apache module: PHP files go to the php-cgi pool through
-# Apache's balancer. The trailing slash in the handler matters (without it mod_proxy finds no
-# handler for "balancer:" and every page is a 500).
+{% endif %}
+{% if (not php_apache_module and php_dir) or php_pools %}
+# php-cgi pools are reached through Apache's balancer: the main PHP's when it has no Apache
+# module (non-thread-safe builds), and one per extra PHP version that a site uses. The trailing
+# slash in the handler matters (without it mod_proxy finds no handler for "balancer:" and
+# every page is a 500).
 <IfModule proxy_fcgi_module>
     ProxyFCGIBackendType GENERIC
     # On Windows Apache sends the script as "/C:/path%20with%20spaces/index.php", which
     # php-cgi can't open ("No input file specified"); hand it the plain path.
     ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^/([A-Za-z]:/.*)$#" SCRIPT_FILENAME "%{unescape:$1}"
+{% if not php_apache_module and php_dir %}
     <Proxy "balancer://php">
 {% for port in php_ports %}
         BalancerMember "fcgi://127.0.0.1:{{ port }}" timeout=300
@@ -88,6 +103,14 @@ PHPIniDir "{{ php_ini_dir }}"
             SetHandler "proxy:balancer://php/"
         </If>
     </FilesMatch>
+{% endif %}
+{% for pool in php_pools %}
+    <Proxy "balancer://{{ pool.slug }}">
+{% for port in pool.ports %}
+        BalancerMember "fcgi://127.0.0.1:{{ port }}" timeout=300
+{% endfor %}
+    </Proxy>
+{% endfor %}
 </IfModule>
 {% endif %}
 

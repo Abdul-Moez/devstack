@@ -52,6 +52,8 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn system_dir() -> PathBuf {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
+    // SAFETY: the pointer and length describe `buf`, which outlives the call; Windows writes at
+    // most `buf.len()` UTF-16 units and returns how many (or the size needed when too small).
     let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n > 0 && n < buf.len() {
         PathBuf::from(String::from_utf16_lossy(&buf[..n]))
@@ -77,6 +79,8 @@ pub fn keep_std_handles_private() {
     let handles = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
     for h in handles {
         if !h.is_null() {
+            // SAFETY: `h` is one of this process's own standard handles, checked non-null;
+            // changing its inherit flag doesn't close or invalidate it.
             unsafe {
                 SetHandleInformation(h as _, HANDLE_FLAG_INHERIT, 0);
             }
@@ -100,6 +104,10 @@ pub fn run_elevated(args: &[String]) -> Result<i32> {
     let verb = wide("runas");
     let file = wide(&args[0]);
     let params = wide(&args[1..].iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "));
+    // SAFETY: SHELLEXECUTEINFOW is plain data for which all-zero is a valid value. The string
+    // pointers point at NUL-terminated buffers (`wide`) that live until the end of this
+    // function. hProcess is only used after ShellExecuteExW succeeded with
+    // SEE_MASK_NOCLOSEPROCESS, and closed exactly once.
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -131,6 +139,8 @@ pub fn broadcast_env_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
     let env = wide("Environment");
     let mut result: usize = 0;
+    // SAFETY: `env` is a NUL-terminated buffer that outlives the call (the timeout bounds it);
+    // `result` is a valid place for the reply.
     unsafe {
         SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, env.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, &mut result);
     }
@@ -147,7 +157,13 @@ pub fn update_user_path(add: &[PathBuf], remove: &[PathBuf]) -> Result<()> {
     use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
     use winreg::{RegKey, RegValue};
     let env = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
-    let current: String = env.get_value("Path").unwrap_or_default();
+    // A missing value is an empty PATH. Any other read error stops here: writing back a PATH
+    // that holds only devstack's folders would throw the user's own entries away.
+    let current: String = match env.get_value("Path") {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("couldn't read your user PATH, so it was left as it is"),
+    };
     let kind = env.get_raw_value("Path").map(|v| v.vtype).unwrap_or(RegType::REG_EXPAND_SZ);
     let drop: Vec<String> = add.iter().chain(remove).map(|p| norm(&p.display().to_string())).collect();
     let mut parts: Vec<String> = add.iter().map(|p| p.display().to_string()).collect();
@@ -163,6 +179,44 @@ pub fn update_user_path(add: &[PathBuf], remove: &[PathBuf]) -> Result<()> {
 #[cfg(not(windows))]
 pub fn update_user_path(_add: &[PathBuf], _remove: &[PathBuf]) -> Result<()> {
     anyhow::bail!("Editing PATH is only supported on Windows.")
+}
+
+/// Whether every one of `dirs` is on the user PATH (None if it couldn't be read). Read only.
+#[cfg(windows)]
+pub fn on_user_path(dirs: &[PathBuf]) -> Option<bool> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let env = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_READ).ok()?;
+    let current: String = env.get_value("Path").unwrap_or_default();
+    let have: Vec<String> = current.split(';').map(norm).collect();
+    Some(!dirs.is_empty() && dirs.iter().all(|d| have.contains(&norm(&d.display().to_string()))))
+}
+
+#[cfg(not(windows))]
+pub fn on_user_path(_dirs: &[PathBuf]) -> Option<bool> {
+    None
+}
+
+/// The Windows folder (C:\Windows): the parent of the system folder, asked from Windows.
+pub fn windows_dir() -> PathBuf {
+    let sys = system_dir();
+    sys.parent().map(Path::to_path_buf).unwrap_or(sys)
+}
+
+/// False when Windows is set to show no animations (Settings > Accessibility > Visual effects).
+#[cfg(windows)]
+pub fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut on: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the pointed-to i32, which lives
+    // on this stack frame for the whole call.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+    ok == 0 || on != 0
+}
+
+#[cfg(not(windows))]
+pub fn animations_enabled() -> bool {
+    true
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -237,6 +291,7 @@ pub fn gui_command(root: &Path) -> String {
 
 #[cfg(windows)]
 pub fn is_admin() -> bool {
+    // SAFETY: takes no arguments and only reads the current process token.
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
@@ -294,6 +349,11 @@ pub fn show_window(hwnd: isize) {
         GetWindowLongPtrW, IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_RESTORE, SW_SHOW,
         WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
+    if hwnd == 0 {
+        return; // the window handle wasn't found at startup
+    }
+    // SAFETY: plain window calls on a handle; Windows checks it and fails harmlessly if the
+    // window is gone. No pointers are passed.
     unsafe {
         let h = hwnd as windows_sys::Win32::Foundation::HWND;
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -320,6 +380,11 @@ pub fn hide_window(hwnd: isize) {
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
         SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: as in `show_window`: window calls on a checked handle, no pointers but the null
+    // "insert after" handle that SWP_NOZORDER tells Windows to ignore.
     unsafe {
         let h = hwnd as windows_sys::Win32::Foundation::HWND;
         ShowWindow(h, SW_HIDE); // the taskbar only notices a style change while the window is hidden
@@ -338,6 +403,11 @@ pub fn hide_window(hwnd: isize) {
 #[cfg(windows)]
 pub fn repaint_window(hwnd: isize) {
     use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT, RDW_INVALIDATE};
+    if hwnd == 0 {
+        return; // a null handle would mean the desktop
+    }
+    // SAFETY: null rectangle and region mean "the whole window"; the handle is checked by
+    // Windows. RedrawWindow may be called from any thread.
     unsafe {
         RedrawWindow(hwnd as windows_sys::Win32::Foundation::HWND, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_INTERNALPAINT);
     }
@@ -367,20 +437,30 @@ pub fn popup_menu(items: &[PopupItem]) -> Option<u32> {
         HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP,
     };
+    /// # Safety
+    /// Must run on the thread that shows the menu; the returned menu belongs to the caller,
+    /// which destroys it (DestroyMenu also frees the submenus attached here).
     unsafe fn build(items: &[PopupItem]) -> HMENU {
-        let menu = CreatePopupMenu();
+        // SAFETY: every label is a fresh NUL-terminated buffer that lives until AppendMenuW
+        // returns (Windows copies it); submenu handles come from CreatePopupMenu.
+        let menu = unsafe { CreatePopupMenu() };
         for item in items {
             match item {
                 PopupItem::Item { label, id, checked, enabled } => {
                     let flags = MF_STRING | if *checked { MF_CHECKED } else { 0 } | if *enabled { 0 } else { MF_GRAYED };
                     // "&" would underline the next letter; these labels are plain text
-                    AppendMenuW(menu, flags, *id as usize, wide(&label.replace('&', "&&")).as_ptr());
+                    let text = wide(&label.replace('&', "&&"));
+                    // SAFETY: see above; `text` lives until the call returns.
+                    unsafe { AppendMenuW(menu, flags, *id as usize, text.as_ptr()) };
                 }
                 PopupItem::Sub(label, kids) => {
-                    AppendMenuW(menu, MF_POPUP | MF_STRING, build(kids) as usize, wide(&label.replace('&', "&&")).as_ptr());
+                    let text = wide(&label.replace('&', "&&"));
+                    // SAFETY: see above; `build` has the same contract as this function.
+                    unsafe { AppendMenuW(menu, MF_POPUP | MF_STRING, build(kids) as usize, text.as_ptr()) };
                 }
                 PopupItem::Sep => {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                    // SAFETY: a separator takes no text.
+                    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
                 }
             }
         }
@@ -391,6 +471,8 @@ pub fn popup_menu(items: &[PopupItem]) -> Option<u32> {
         // the menu is up, which is what makes a click anywhere else close the menu.
         static OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     }
+    // SAFETY: runs on the UI thread that owns OWNER's window (thread-local). Every pointer is
+    // to a local that outlives its call; the menu built here is destroyed here, once.
     unsafe {
         let owner = OWNER.with(|o| {
             if o.get() == 0 {
@@ -425,6 +507,8 @@ pub fn popup_menu(_items: &[PopupItem]) -> Option<u32> {
 pub fn menu_open() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE};
+    // SAFETY: GUITHREADINFO is plain data (all-zero is valid) with cbSize set as required;
+    // Windows fills it in place.
     unsafe {
         let mut info: GUITHREADINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
@@ -451,6 +535,8 @@ pub fn single_instance(root: &Path) -> bool {
     use sha1::Digest;
     let hash = crate::util::hex(&sha1::Sha1::digest(root.display().to_string().to_lowercase().as_bytes()));
     let name = wide(&format!("Local\\devstack-{}", &hash[..12]));
+    // SAFETY: `name` is NUL-terminated and outlives the call; null security attributes mean
+    // the default. GetLastError is read right after CreateMutexW, on the same thread.
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -474,11 +560,14 @@ fn find_running_window() -> Option<isize> {
     let title = wide(crate::APP_NAME);
     let mut after: HWND = std::ptr::null_mut();
     loop {
+        // SAFETY: `title` is NUL-terminated and outlives the call; null parent and class mean
+        // "top-level windows, any class"; `after` is null or a handle Windows returned.
         let hwnd = unsafe { FindWindowExW(std::ptr::null_mut(), after, std::ptr::null(), title.as_ptr()) };
         if hwnd.is_null() {
             return None;
         }
         let mut pid = 0u32;
+        // SAFETY: `pid` is a valid place for the process id; the handle came from Windows.
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid != std::process::id() && crate::procs::process_name(pid).is_some_and(|n| n.to_lowercase() == me) {
             return Some(hwnd as isize);
@@ -511,7 +600,8 @@ pub fn edit_file(path: &Path, editor: &str) -> Result<()> {
     if !editor.trim().is_empty() {
         Command::new(editor.trim()).arg(path).spawn()?;
     } else if cfg!(windows) {
-        Command::new("notepad.exe").arg(path).spawn()?;
+        // From the Windows folder itself, not whatever "notepad.exe" PATH finds first.
+        Command::new(windows_dir().join("notepad.exe")).arg(path).spawn()?;
     } else {
         open_path(path)?;
     }

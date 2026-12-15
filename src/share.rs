@@ -22,10 +22,10 @@ pub fn running(app: &App) -> Option<ProcRec> {
 }
 
 pub fn start(app: &App, site: &Site, log: Log) -> Result<String> {
-    let v = app.active("ngrok").ok_or_else(|| service_err("ngrok is not installed: Tools > Quick add > ngrok."))?;
+    let v = app.active("ngrok").ok_or_else(|| service_err("ngrok is not installed. Add it on the Install page."))?;
     let token = app.secrets.str("ngrok_authtoken");
     if token.is_empty() {
-        return Err(service_err("Add your ngrok authtoken in Preferences first (free at dashboard.ngrok.com)."));
+        return Err(service_err("Add your ngrok authtoken first: Settings > Backups and sharing (free at dashboard.ngrok.com)."));
     }
     stop(app, log)?;
     let port = app.settings.port("http");

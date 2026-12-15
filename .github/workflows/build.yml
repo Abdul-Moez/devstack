@@ -43,9 +43,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo build --release
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

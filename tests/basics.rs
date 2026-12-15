@@ -740,7 +740,8 @@ fn settings_cannot_smuggle_code_into_generated_configs() {
 
     let dashboard = root.join("etc/dashboard/index.php");
     let text = fs::read_to_string(&dashboard).unwrap();
-    assert!(text.contains(r"o\'brien") && text.contains(r"{name}.test\'; system(\'calc\'); //"), "quotes are escaped");
+    assert!(text.contains(r"o\'brien"), "quotes are escaped");
+    assert!(!text.contains("system(") && text.contains("{name}.test"), "an invalid host name template is replaced by {{name}}.test");
     let pma = fs::read_to_string(root.join("bin/phpmyadmin/phpmyadmin-5.2.3/config.inc.php")).unwrap();
     assert!(pma.contains("['port'] = '3306';") && pma.contains(r"o\'brien"), "the port is a number again: {pma}");
     let ini = fs::read_to_string(root.join("bin/php/php-8.4.14-ts/php.ini")).unwrap();
@@ -757,7 +758,9 @@ fn settings_cannot_smuggle_code_into_generated_configs() {
 #[test]
 fn local_ca_can_only_vouch_for_local_names() {
     assert_eq!(ssl::zone_for("blog.test", "test"), "test");
-    assert_eq!(ssl::zone_for("*.shop.local", "test"), "local");
+    assert_eq!(ssl::zone_for("*.shop.local", "test"), "shop.local", ".local holds real devices: a zone per site");
+    assert_eq!(ssl::zone_for("shop.co.uk", "co.uk"), "shop.co.uk", "never a public suffix");
+    assert_eq!(ssl::zone_for("shop.acme.com", "acme.com"), "shop.acme.com");
     assert_eq!(ssl::zone_for("api.dev.acme.com", "dev.acme.com"), "dev.acme.com");
     assert_eq!(ssl::zone_for("intranet.acme.com", "test"), "intranet.acme.com", "never a whole public suffix");
 
@@ -806,4 +809,413 @@ fn windows_files_are_found_through_windows() {
         assert!(dir.join("drivers").join("etc").join("hosts").is_file(), "{}", dir.display());
         assert!(dir.join("ipconfig.exe").is_file());
     }
+}
+
+// ------------------------------------------------------------------ fixes of 2026-12-14
+
+#[test]
+fn settings_page_saves_only_what_was_changed_on_it() {
+    use devstack::settings::changed_keys;
+    use serde_json::json;
+    let original = json!({"lan_access": false, "php": {"timezone": "UTC"}, "ports": {"http": 80, "mysql": 3306}});
+    let mut edited = original.clone();
+    edited["php"]["timezone"] = json!("Asia/Karachi");
+    edited["ports"]["mysql"] = json!(3307);
+    let keys = ["lan_access", "php.timezone", "ports"];
+    let got = changed_keys(&original, &edited, &keys);
+    assert_eq!(got, vec![("php.timezone".to_string(), json!("Asia/Karachi")), ("ports.mysql".to_string(), json!(3307))]);
+    assert!(changed_keys(&original, &original, &keys).is_empty(), "nothing changed, nothing written");
+}
+
+#[test]
+fn session_and_upload_folders_exist_from_the_start() {
+    let root = temp_root();
+    let _app = App::new(Some(root.clone())).unwrap();
+    assert!(root.join("tmp/php/sessions").is_dir() && root.join("tmp/php/uploads").is_dir());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_and_unfinished_backups_never_push_out_good_ones() {
+    use devstack::database::{dump_file_stem, newest_backup, prune, prune_incomplete};
+    let root = temp_root();
+    for d in ["20261201-100000", "20261202-100000", "20261203-100000", "20261204-100000.partial", "20261205-100000-incomplete",
+              "20261206-100000-incomplete", "20261207-100000-incomplete"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    assert_eq!(newest_backup(&root).unwrap().file_name().unwrap(), "20261203-100000", "only finished runs can be restored");
+    prune(&root, 2);
+    assert!(!root.join("20261201-100000").exists() && root.join("20261202-100000").exists());
+    assert!(root.join("20261204-100000.partial").exists() && root.join("20261205-100000-incomplete").exists(), "unfinished runs don't count");
+    prune_incomplete(&root, 2);
+    assert!(!root.join("20261205-100000-incomplete").exists() && root.join("20261207-100000-incomplete").exists());
+
+    let mut used = vec![];
+    assert_eq!(dump_file_stem("shop", &mut used), "shop");
+    assert_eq!(dump_file_stem("my db/../x", &mut used), "my_db_.._x");
+    assert_eq!(dump_file_stem("SHOP", &mut used), "SHOP-2", "names differing only in case get a number");
+    assert_eq!(dump_file_stem("..", &mut used), "database");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_one_label_template_suffix_is_never_a_ca_zone() {
+    use devstack::sites::{template_or_default, template_problem};
+    assert_eq!(ssl::zone_for("shop.dev", "dev"), "shop.dev", "never all of .dev");
+    assert_eq!(ssl::zone_for("api.dev.acme.com", "dev.acme.com"), "dev.acme.com");
+    assert!(!ssl::zone_allowed("dev") && ssl::zone_allowed("test") && ssl::zone_allowed("shop.dev"));
+
+    assert_eq!(template_problem("{name}.test"), None);
+    assert_eq!(template_problem("{name}.dev.acme.com"), None);
+    for bad in ["{name}.Test", "{name}", "{name}.{name}.test", "site.test", "{name}.te st", "{name}..test"] {
+        assert!(template_problem(bad).is_some(), "{bad:?} should be refused");
+        assert_eq!(template_or_default(bad), "{name}.test");
+    }
+
+    // An old CA that covers a whole real TLD is made again without it.
+    let root = temp_root();
+    let app = App::new(Some(root.clone())).unwrap();
+    let hosts = vec!["shop.test".to_string()];
+    ssl::ensure_ca_covers(&app.paths, &hosts, "test").unwrap();
+    let meta = root.join("etc/ssl/ca/devstack-ca.json");
+    fs::write(&meta, r#"{"zones": ["dev", "localhost", "test"]}"#).unwrap();
+    assert!(ssl::ensure_ca_covers(&app.paths, &hosts, "test").unwrap(), "remade: it must be trusted again");
+    assert_eq!(ssl::ca_zones(&app.paths).unwrap(), ["localhost", "test"]);
+    assert!(!ssl::ensure_ca_covers(&app.paths, &["shop".to_string()], "").unwrap(), "a one-label host adds no zone");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn state_readers_never_lose_a_write() {
+    let root = temp_root();
+    let app = std::sync::Arc::new(App::new(Some(root.clone())).unwrap());
+    let writer = {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            for i in 0..60u32 {
+                let rec = devstack::settings::ProcRec { pid: i + 1, ..Default::default() };
+                app.state.set_procs(&format!("svc{i}"), &[rec]).unwrap();
+            }
+        })
+    };
+    for _ in 0..200 {
+        let _ = app.state.procs("svc0");
+        let _ = app.state.value("project");
+    }
+    writer.join().unwrap();
+    for i in 0..60u32 {
+        assert_eq!(app.state.procs(&format!("svc{i}")).len(), 1, "svc{i} was lost");
+    }
+    drop(app);
+    // A corrupt state.json no longer keeps devstack from starting.
+    fs::write(root.join("tmp/state.json"), "{ not json").unwrap();
+    assert!(App::new(Some(root.clone())).is_ok());
+    assert!(root.join("tmp/state.json.bad").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_broken_hosts_block_never_takes_the_users_lines() {
+    let block = hosts::build_block(&["a.test".into()]);
+    // An unterminated block, then the user's own lines, then a complete block.
+    let text = format!("127.0.0.1 localhost\n{}\n127.0.0.1 old.test\n10.0.0.5 nas.home\n# mine\n\n{block}\n", hosts::BEGIN);
+    let fixed = hosts::with_block(&text, &block);
+    assert!(fixed.contains("10.0.0.5 nas.home") && fixed.contains("# mine"), "{fixed}");
+    assert!(!fixed.contains("old.test"));
+    assert_eq!(fixed.matches(hosts::BEGIN).count(), 1);
+    assert!(hosts::block_is_safe(&fixed));
+    // Look-alike markers and lone carriage returns are refused by the elevated helper.
+    let lookalike = format!("{}\n127.0.0.1 a.test\n{} junk\n", hosts::BEGIN, hosts::END);
+    assert!(!hosts::block_is_safe(&lookalike));
+    let cr = format!("{}\n127.0.0.1 a.test\r6.6.6.6 bank.com\n{}\n", hosts::BEGIN, hosts::END);
+    assert!(!hosts::block_is_safe(&cr));
+}
+
+#[test]
+fn odd_folder_names_are_skipped_with_a_reason() {
+    let root = temp_root();
+    let app = App::new(Some(root.clone())).unwrap();
+    for d in ["pay$roll", "shop", "under_score"] {
+        fs::create_dir_all(root.join("www").join(d)).unwrap();
+    }
+    let (sites, skipped) = devstack::sites::discover_all(&app);
+    let names: Vec<&str> = sites.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"shop") && !names.contains(&"pay$roll"));
+    assert!(skipped.iter().any(|k| k.folder == "pay$roll" && k.reason.contains('$')), "{skipped:?}");
+    fs::write(root.join("usr/sites.json"), "{ \"shop\": ").unwrap();
+    let skipped = devstack::sites::skipped(&app);
+    assert!(skipped.iter().any(|k| k.folder == "usr/sites.json" && k.reason.contains("valid JSON")), "{skipped:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn php_sizes_and_timezone_are_checked_before_they_reach_configs() {
+    use devstack::configs::valid_size;
+    for ok in ["512M", "1G", "128k", "1048576", "-1"] {
+        assert!(valid_size(ok), "{ok}");
+    }
+    for bad in ["", "M", "512MB", "1G;", "1G\nevil", "12 M", "-2"] {
+        assert!(!valid_size(bad), "{bad:?}");
+    }
+    let root = temp_root();
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    touch(&root.join("bin/php/php-8.4.14-ts").join(exe("php-cgi")));
+    touch(&root.join("bin/nginx/nginx-1.28.0").join(exe("nginx")));
+    app.settings.set("php.upload_max_filesize", serde_json::json!("1G; return 200 x")).unwrap();
+    app.settings.set("php.timezone", serde_json::json!("Asia/Karachi; evil")).unwrap();
+    app.generate(&|_| {}).unwrap();
+    let nginx = fs::read_to_string(root.join("etc/nginx/nginx.conf")).unwrap();
+    assert!(nginx.contains("client_max_body_size 256M;"), "an invalid size falls back to the default");
+    let ini = fs::read_to_string(root.join("bin/php/php-8.4.14-ts/php.ini")).unwrap();
+    assert!(ini.contains("date.timezone = UTC"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn configs_changed_outside_reload_are_applied_by_the_next_reload() {
+    let root = temp_root();
+    let (_g, _hosts) = fake_hosts(&root);
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    touch(&root.join("bin/apache/apache-2.4.70/bin").join(exe("httpd")));
+    app.generate(&|_| {}).unwrap();
+    let dirty = app.state.value("config_dirty");
+    assert!(dirty.as_array().unwrap().iter().any(|v| v == "apache"), "remembered: {dirty}");
+    // Nothing runs, so Reload has nothing to restart and forgets the marks.
+    app.reload(&|_| {}).unwrap();
+    assert!(app.state.value("config_dirty").as_array().is_none_or(|a| a.is_empty()));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_running_pool_keeps_its_recorded_ports() {
+    let root = temp_root();
+    let app = App::new(Some(root.clone())).unwrap();
+    // This test process stands in for a running php-cgi.
+    let mut rec = devstack::procs::record(std::process::id());
+    rec.port = Some(20000);
+    app.state.set_procs("php", &[rec]).unwrap();
+    app.settings.set("php.children", serde_json::json!(12)).unwrap();
+    assert_eq!(devstack::services::php_pool_ports(&app), [20000], "not 12 new ports with no process behind them");
+    app.state.set_procs("php", &[]).unwrap();
+    assert_eq!(devstack::services::php_pool_ports(&app).len(), 12);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_site_can_run_on_its_own_php_with_its_own_values() {
+    use devstack::sites::{env_problem, set_env, set_php};
+    let root = temp_root();
+    let (_g, _hosts) = fake_hosts(&root);
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    let main = root.join("bin/php/php-8.4.14-ts");
+    touch(&main.join(exe("php-cgi")));
+    touch(&main.join("php8apache2_4.dll"));
+    let old = root.join("bin/php/php-7.1.33-ts");
+    touch(&old.join(exe("php-cgi")));
+    touch(&old.join("ext/php_curl.dll"));
+    app.settings.set("versions.php", serde_json::json!("php-8.4.14-ts")).unwrap();
+    touch(&root.join("bin/apache/apache-2.4.70/bin").join(exe("httpd")));
+    touch(&root.join("bin/nginx/nginx-1.28.0").join(exe("nginx")));
+    for d in ["erp", "pos", "shop"] {
+        fs::create_dir_all(root.join("www").join(d)).unwrap();
+    }
+
+    // Validation of environment values (they end up inside quoted config strings).
+    let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+    assert_eq!(env_problem(&pair("APP_ENV", "maktaba")), None);
+    for (k, v) in [("1X", "a"), ("PHPRC", "x"), ("http_host", "x"), ("A", "x\"y"), ("A", "x\\y"), ("A", "a\nb"), ("A", "${X}")] {
+        assert!(env_problem(&pair(k, v)).is_some(), "{k}={v:?} should be refused");
+    }
+    assert!(env_problem(&[("A".into(), "1".into()), ("a".into(), "2".into())]).unwrap().contains("twice"));
+    assert!(set_php(&app, "erp", Some("php-5.6.40")).is_err(), "only installed versions");
+
+    set_php(&app, "erp", Some("php-7.1.33-ts")).unwrap();
+    set_env(&app, "pos", &pair("APP_ENV", "maktaba")).unwrap();
+    set_php(&app, "shop", Some("php-8.4.14-ts")).unwrap(); // the main PHP: no pool needed
+    let sites = app.sites();
+    let pools = devstack::services::extra_pools(&app, &sites);
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].sites, ["erp.test"]);
+
+    app.reload(&|_| {}).unwrap(); // plans the pool's ports, renders everything
+    let pools = devstack::services::extra_pools(&app, &app.sites());
+    let ports = pools[0].ports.clone();
+    assert_eq!(ports.len(), 4, "php.site_children defaults to 4");
+    assert!(ports[0] >= 10997, "after the main pool: {ports:?}");
+
+    let httpd = fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap();
+    assert!(httpd.contains("LoadModule php_module"), "the main PHP stays inside Apache");
+    assert!(httpd.contains(r#"<Proxy "balancer://php_7_1_33_ts">"#) && httpd.contains(&format!("fcgi://127.0.0.1:{}", ports[0])));
+    assert!(httpd.contains("ProxyFCGISetEnvIf"), "the SCRIPT_FILENAME fix is needed for pools too");
+    assert!(httpd.contains("<FilesMatch \"^\\.\">"), "dotfiles are refused by file name too");
+    let sites_conf = fs::read_to_string(root.join("etc/apache/sites.conf")).unwrap();
+    let erp = sites_conf.split("<VirtualHost").find(|v| v.contains("ServerName erp.test")).unwrap();
+    assert!(erp.contains(r#"SetHandler "proxy:balancer://php_7_1_33_ts/""#), "{erp}");
+    let pos = sites_conf.split("<VirtualHost").find(|v| v.contains("ServerName pos.test")).unwrap();
+    assert!(pos.contains(r#"SetEnv APP_ENV "maktaba""#) && !pos.contains("balancer://php_"));
+    let shop = sites_conf.split("<VirtualHost").find(|v| v.contains("ServerName shop.test")).unwrap();
+    assert!(!shop.contains("balancer://php_"), "a pin equal to the main PHP needs no pool");
+
+    let nginx = fs::read_to_string(root.join("etc/nginx/nginx.conf")).unwrap();
+    assert!(nginx.contains("upstream php_7_1_33_ts {"));
+    let nginx_sites = fs::read_to_string(root.join("etc/nginx/sites.conf")).unwrap();
+    let erp = nginx_sites.split("server {").find(|v| v.contains("server_name erp.test")).unwrap();
+    assert!(erp.contains("fastcgi_pass php_7_1_33_ts;"));
+    let pos = nginx_sites.split("server {").find(|v| v.contains("server_name pos.test")).unwrap();
+    assert!(pos.contains(r#"fastcgi_param APP_ENV "maktaba";"#) && pos.contains("fastcgi_pass php;"));
+
+    // The pool's own php.ini: PHP 7.1 wants full DLL names.
+    let ini = fs::read_to_string(old.join("php.ini")).unwrap();
+    assert!(ini.contains("extension=php_curl.dll") && ini.contains("php-7.1.33-ts/ext"), "{ini}");
+
+    // Pinning back to the main PHP frees the pool's block.
+    set_php(&app, "erp", None).unwrap();
+    app.reload(&|_| {}).unwrap();
+    assert!(devstack::services::extra_pools(&app, &app.sites()).is_empty());
+    assert!(!fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap().contains("balancer://php_"));
+    let _ = fs::remove_dir_all(root);
+}
+
+// ------------------------------------------------------------------ fixes of 2026-12-15
+
+/// A process that just sits there for a while, standing in for a php-cgi.
+fn idle_process() -> std::process::Child {
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "60", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("60");
+        c
+    };
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap()
+}
+
+#[test]
+fn reload_that_restarts_a_pool_keeps_the_certificates_in_the_web_config() {
+    let root = temp_root();
+    let (_g, _hosts) = fake_hosts(&root);
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    let main = root.join("bin/php/php-8.4.14-ts");
+    touch(&main.join(exe("php-cgi")));
+    touch(&main.join("php8apache2_4.dll"));
+    touch(&root.join("bin/php/php-7.4.33-ts").join(exe("php-cgi")));
+    app.settings.set("versions.php", serde_json::json!("php-8.4.14-ts")).unwrap();
+    touch(&root.join("bin/apache/apache-2.4.70/bin").join(exe("httpd")));
+    fs::create_dir_all(root.join("www/erp")).unwrap();
+    devstack::sites::set_php(&app, "erp", Some("php-7.4.33-ts")).unwrap();
+    app.reload(&|_| {}).unwrap();
+    let conf = root.join("etc/apache/sites.conf");
+    assert!(fs::read_to_string(&conf).unwrap().contains("erp.test.crt"), "HTTPS is on by default");
+
+    // The pool "runs" (an idle process stands in), then a PHP setting changes and Reload
+    // restarts it. The config written on that path once had empty certificate paths.
+    let mut child = idle_process();
+    let mut rec = devstack::procs::record(child.id());
+    rec.port = Some(30997);
+    app.state.set_procs("php:php-7.4.33-ts", &[rec]).unwrap();
+    app.settings.set("php.memory_limit", serde_json::json!("1G")).unwrap();
+    app.reload(&|_| {}).unwrap();
+    let text = fs::read_to_string(&conf).unwrap();
+    assert!(!text.contains("SSLCertificateFile \"\""), "certificate paths must survive: {text}");
+    assert!(text.contains("erp.test.crt"));
+    assert!(devstack::services::recorded_pools(&app).is_empty() || !devstack::services::extra_pool_running(&app, "php-7.4.33-ts"), "no web server: the pool is stopped");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_site_can_be_served_on_a_network_port_of_its_own() {
+    use devstack::sites::{port_problem, set_port};
+    let root = temp_root();
+    let (_g, _hosts) = fake_hosts(&root);
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    touch(&root.join("bin/php/php-8.4.14-ts").join(exe("php-cgi")));
+    touch(&root.join("bin/apache/apache-2.4.70/bin").join(exe("httpd")));
+    touch(&root.join("bin/nginx/nginx-1.28.0").join(exe("nginx")));
+    for d in ["erp", "pos"] {
+        fs::create_dir_all(root.join("www").join(d)).unwrap();
+    }
+    assert!(port_problem(&app, "erp", 80).is_some(), "below 1024");
+    assert!(port_problem(&app, "erp", 3306).unwrap().contains("devstack's own"), "MySQL's port");
+    assert_eq!(port_problem(&app, "erp", 8001), None);
+    // A hand-written usr/apache file that already opens the port has to go first.
+    let own = root.join("usr/apache/erp-lan.conf");
+    fs::write(&own, "# Listen 9999\nListen 8001\n<VirtualHost *:8001>\n</VirtualHost>\n").unwrap();
+    assert!(port_problem(&app, "erp", 8001).unwrap().contains("erp-lan.conf"));
+    assert_eq!(port_problem(&app, "erp", 9999), None, "a commented-out line doesn't count");
+    fs::remove_file(&own).unwrap();
+    set_port(&app, "erp", Some(8001)).unwrap();
+    assert!(port_problem(&app, "pos", 8001).unwrap().contains("erp.test"), "one site per port");
+    assert!(set_port(&app, "pos", Some(8001)).is_err());
+    assert_eq!(port_problem(&app, "erp", 8001), None, "its own port is fine");
+    // A hand-edited duplicate or reserved port is ignored, never rendered twice.
+    fs::write(root.join("usr/sites.json"), r#"{"erp": {"port": 8001}, "pos": {"port": 8001}}"#).unwrap();
+    let ports: Vec<Option<u16>> = app.sites().iter().map(|s| s.port).collect();
+    assert_eq!(ports, [Some(8001), None]);
+
+    app.reload(&|_| {}).unwrap();
+    let httpd = fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap();
+    assert_eq!(httpd.matches("Listen 8001\n").count(), 1, "open to the network on that port only");
+    assert!(httpd.contains("Listen 127.0.0.1:80\n"), "the normal ports stay local");
+    let sites_conf = fs::read_to_string(root.join("etc/apache/sites.conf")).unwrap();
+    assert!(sites_conf.contains("<VirtualHost *:80 *:8001>\n    ServerName erp.test"));
+    assert!(sites_conf.contains("<VirtualHost *:80>\n    ServerName pos.test"));
+    let nginx = fs::read_to_string(root.join("etc/nginx/sites.conf")).unwrap();
+    let erp = nginx.split("server {").find(|v| v.contains("server_name erp.test")).unwrap();
+    assert!(erp.contains("listen 8001 default_server;"));
+
+    // erp gives the port up: the hand-edited file still names it for pos, which now gets it.
+    set_port(&app, "erp", None).unwrap();
+    assert_eq!(app.sites().iter().map(|s| s.port).collect::<Vec<_>>(), [None, Some(8001)]);
+    set_port(&app, "pos", None).unwrap();
+    app.reload(&|_| {}).unwrap();
+    assert!(!fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap().contains("Listen 8001"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_users_own_comment_that_looks_like_a_marker_stays_in_the_hosts_file() {
+    let mine = format!("127.0.0.1 localhost\n{} notes of my own\n10.0.0.5 nas.home\r\n", hosts::BEGIN);
+    let block = hosts::build_block(&["a.test".into()]);
+    let with = hosts::with_block(&mine, &block);
+    assert!(with.contains("notes of my own") && with.contains("10.0.0.5 nas.home"), "{with}");
+    assert!(hosts::block_is_safe(&with), "a stray carriage return or look-alike outside the block must not block updates");
+    assert_eq!(hosts::with_block(&with, ""), hosts::with_block(&mine, ""), "idempotent outside the block");
+}
+
+#[test]
+fn a_restarted_pool_goes_back_to_its_own_ports() {
+    let root = temp_root();
+    let (_g, _hosts) = fake_hosts(&root);
+    let app = App::new(Some(root.clone())).unwrap();
+    app.settings.set("updates.cacert", serde_json::json!(false)).unwrap();
+    for v in ["php-8.4.14-ts", "php-8.3.20-ts", "php-7.4.33-ts"] {
+        touch(&root.join("bin/php").join(v).join(exe("php-cgi")));
+    }
+    app.settings.set("versions.php", serde_json::json!("php-8.4.14-ts")).unwrap();
+    touch(&root.join("bin/apache/apache-2.4.70/bin").join(exe("httpd")));
+    for d in ["a", "b"] {
+        fs::create_dir_all(root.join("www").join(d)).unwrap();
+    }
+    devstack::sites::set_php(&app, "a", Some("php-8.3.20-ts")).unwrap();
+    devstack::sites::set_php(&app, "b", Some("php-7.4.33-ts")).unwrap();
+    app.reload(&|_| {}).unwrap();
+    let ports = |v: &str| devstack::services::extra_pool_ports(&app, v);
+    let (first, second) = (ports("php-8.3.20-ts"), ports("php-7.4.33-ts"));
+    assert!(second[0] > first[0], "two blocks, one after the other: {first:?} {second:?}");
+    // The first pool's site goes back to the main PHP: its block is freed. The second pool
+    // stays where it is, also across later reloads.
+    devstack::sites::set_php(&app, "a", None).unwrap();
+    app.reload(&|_| {}).unwrap();
+    app.reload(&|_| {}).unwrap();
+    assert_eq!(ports("php-7.4.33-ts"), second, "the pool must not move into the freed block");
+    let _ = fs::remove_dir_all(root);
 }

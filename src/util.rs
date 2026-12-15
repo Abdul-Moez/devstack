@@ -159,6 +159,32 @@ pub fn run(mut cmd: Command, timeout: Duration) -> Result<CmdOut> {
     Ok(CmdOut { code, stdout, stderr })
 }
 
+/// Run a command with a file as its stdin and capture output (a SQL dump of any size goes
+/// to the mysql client this way: no file name to quote, nothing held in memory).
+pub fn run_file_input(mut cmd: Command, input: &Path, timeout: Duration) -> Result<CmdOut> {
+    let file = fs::File::open(input).with_context(|| format!("couldn't open {}", input.display()))?;
+    cmd.stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("couldn't run {:?}", cmd.get_program()))?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut b);
+            }
+            b
+        })
+    };
+    let t1 = read(out.map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let t2 = read(err.map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let code = wait_with_timeout(&mut child, timeout)?;
+    Ok(CmdOut {
+        code,
+        stdout: String::from_utf8_lossy(&t1.join().unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&t2.join().unwrap_or_default()).into_owned(),
+    })
+}
+
 /// Run a command with input on stdin and capture output.
 pub fn run_input(mut cmd: Command, input: &str, timeout: Duration) -> Result<CmdOut> {
     use std::io::Write;

@@ -42,23 +42,42 @@ fn hostname() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this computer".into())
 }
 
-/// Top-level names that only exist for local use: one zone covers every site under them.
-const LOCAL_TLDS: &[&str] = &["test", "localhost", "local", "example", "invalid", "internal", "lan", "home", "corp"];
+/// Top-level names reserved for testing (RFC 2606 / 6761), which can never be real sites: one
+/// zone covers every site under them. Names like .local, .lan, .home, .corp and .internal are
+/// not here on purpose: real devices and company services live under them, so a site there
+/// gets a zone of its own (the CA is made again, and trusted again, when one is added).
+const LOCAL_TLDS: &[&str] = &["test", "localhost", "example", "invalid"];
 
 /// The DNS zone the CA must be allowed to sign for, for one host name. `suffix` is the fixed
 /// end of the host name template ("test" for "{name}.test", "dev.acme.com" for
 /// "{name}.dev.acme.com").
+///
+/// A suffix is only used as a zone when it has at least three labels. With "{name}.dev" the
+/// zone would be all of .dev, and with "{name}.co.uk" all of .co.uk (a public suffix; the
+/// same goes for .com.au, .github.io, ...): the CA the user trusts could then sign for every
+/// site under it. Hosts under shorter suffixes get a zone each.
 pub fn zone_for(host: &str, suffix: &str) -> String {
     let host = host.trim_start_matches("*.").to_lowercase();
     let tld = host.rsplit('.').next().unwrap_or("");
     if LOCAL_TLDS.contains(&tld) {
         tld.to_string()
-    } else if !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}"))) {
+    } else if suffix.split('.').count() >= 3 && (host == suffix || host.ends_with(&format!(".{suffix}"))) {
         suffix.to_string()
     } else {
         host
     }
 }
+
+/// A zone the CA may hold: a reserved test name, or a name with at least two labels (a
+/// site's own host name, or a template suffix of three labels or more; see `zone_for`).
+pub fn zone_allowed(zone: &str) -> bool {
+    LOCAL_TLDS.contains(&zone) || zone.contains('.')
+}
+
+/// The zone rules a CA was made under (stored next to it). A CA from older rules, which
+/// could hold a public suffix such as "co.uk" or all of ".local", is made again from the
+/// current sites only.
+const ZONE_RULES: u64 = 2;
 
 fn ca_meta(paths: &Paths) -> PathBuf {
     paths.ssl.join("ca").join("devstack-ca.json")
@@ -68,6 +87,10 @@ fn ca_meta(paths: &Paths) -> PathBuf {
 pub fn ca_zones(paths: &Paths) -> Option<Vec<String>> {
     let v = crate::util::load_json(&ca_meta(paths))?;
     Some(v["zones"].as_array()?.iter().filter_map(|z| z.as_str().map(str::to_string)).collect())
+}
+
+fn ca_rules(paths: &Paths) -> u64 {
+    crate::util::load_json(&ca_meta(paths)).and_then(|v| v["rules"].as_u64()).unwrap_or(1)
 }
 
 fn create_ca(paths: &Paths, zones: &[String]) -> Result<(String, String)> {
@@ -92,10 +115,10 @@ fn create_ca(paths: &Paths, zones: &[String]) -> Result<(String, String)> {
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(CA_DAYS);
     let cert = params.self_signed(&kp)?;
-    fs::create_dir_all(crt.parent().unwrap())?;
-    fs::write(&key, kp.serialize_pem())?;
-    fs::write(&crt, cert.pem())?;
-    fs::write(ca_meta(paths), serde_json::to_string_pretty(&json!({"zones": zones}))?)?;
+    // Each file is written whole and swapped in (never a half-written key or certificate).
+    crate::util::write_if_changed(&key, &kp.serialize_pem())?;
+    crate::util::write_if_changed(&crt, &cert.pem())?;
+    crate::util::write_if_changed(&ca_meta(paths), &serde_json::to_string_pretty(&json!({"zones": zones, "rules": ZONE_RULES}))?)?;
     Ok((cert.pem(), kp.serialize_pem()))
 }
 
@@ -113,7 +136,9 @@ pub fn ensure_ca(paths: &Paths) -> Result<(String, String)> {
 /// one has to be trusted again. The old key is overwritten, so the old CA is dead even if
 /// Windows still lists it.
 pub fn ensure_ca_covers(paths: &Paths, hosts: &[String], suffix: &str) -> Result<bool> {
-    let mut zones: Vec<String> = hosts.iter().map(|h| zone_for(h, suffix)).collect();
+    // A one-label host ("shop") would make its own name a zone, which is a real top-level
+    // domain too; such hosts are left out (their certificate won't be trusted).
+    let mut zones: Vec<String> = hosts.iter().map(|h| zone_for(h, suffix)).filter(|z| zone_allowed(z)).collect();
     zones.extend(["localhost".to_string(), "test".to_string()]);
     zones.sort();
     zones.dedup();
@@ -121,12 +146,18 @@ pub fn ensure_ca_covers(paths: &Paths, hosts: &[String], suffix: &str) -> Result
     let existed = crt.exists() && key.exists();
     if existed {
         if let Some(have) = ca_zones(paths) {
-            if zones.iter().all(|z| have.contains(z)) {
+            let current = ca_rules(paths) == ZONE_RULES;
+            let safe = current && have.iter().all(|z| zone_allowed(z));
+            if safe && zones.iter().all(|z| have.contains(z)) {
                 return Ok(false);
             }
-            zones.extend(have);
-            zones.sort();
-            zones.dedup();
+            // Zones of a CA made under the current rules are kept (a site that is switched
+            // off and on again needs no new CA); zones from older rules are not.
+            if current {
+                zones.extend(have.into_iter().filter(|z| zone_allowed(z)));
+                zones.sort();
+                zones.dedup();
+            }
         }
     }
     create_ca(paths, &zones)?;
@@ -204,7 +235,24 @@ pub fn trust(paths: &Paths) -> Result<bool> {
     let (crt, _) = ca_files(paths);
     let out = run(command("certutil", ["-user".to_string(), "-addstore".into(), "Root".into(), crt.display().to_string()]), Duration::from_secs(600))
         .context("running certutil")?;
+    if out.ok() {
+        remove_old_cas(paths);
+    }
     Ok(out.ok())
+}
+
+/// Take earlier devstack CAs out of the user's trusted roots (Windows asks for each). When
+/// the CA is made again it keeps its name but gets a new key; a browser that still finds the
+/// old one under that name reports every site as "invalid signature".
+fn remove_old_cas(paths: &Paths) {
+    let Ok(keep) = thumbprint(paths) else { return };
+    // The thumbprint travels in an environment variable, so nothing in it is read as script.
+    const SCRIPT: &str = "Get-ChildItem Cert:\\CurrentUser\\Root | Where-Object { $_.Subject -like '*CN=devstack local CA (*' -and \
+        $_.Subject -like '*O=devstack*' -and $_.Thumbprint -ne $env:DS_KEEP_CA } | ForEach-Object { certutil -user -delstore Root $_.Thumbprint | Out-Null }";
+    let powershell = crate::winutil::system_dir().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let mut c = command(powershell, ["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    c.env("DS_KEEP_CA", keep);
+    let _ = run(c, Duration::from_secs(600));
 }
 
 pub fn untrust(paths: &Paths) -> Result<bool> {

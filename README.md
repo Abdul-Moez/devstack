@@ -72,8 +72,10 @@ If your Laragon databases have a root password, tell devstack: Databases > Root 
 2. **Tools > Trust the local CA** so HTTPS works without browser warnings.
 3. Create a folder in `www\`, or use **New project**. `www\blog` becomes https://blog.test.
 
-The window has a sidebar (Overview, Sites, New project, Install, PHP, Databases, Tools, Logs,
-Settings); right-clicking the tray icon gives the same actions while the window is hidden.
+The window has a sidebar (Overview, Sites, PHP, Databases, Install, Tools, Logs, Settings) and
+a bar along the top with a light per service and Start all / Stop all / Reload on every page.
+New project opens from the Sites page. Right-clicking the tray icon gives the same actions
+while the window is hidden.
 
 ## Everyday use
 
@@ -81,13 +83,16 @@ Settings); right-clicking the tray icon gives the same actions while the window 
 |---|---|
 | New project | New project page: Laravel (latest or 11/10/9/8/6/5.5) / WordPress / Symfony / Django / Flask / … |
 | Django or Flask | New project makes the project with its own `.venv`, starts the dev server in a console window (`run.bat` starts it again later) and https://name.test forwards to it |
-| Switch PHP / MySQL / Node version | Version dropdown on the Overview, or the Install page ("Use this one") |
-| Serve a project from another folder | By default a project is served from `public\` if it has one, else from its own folder. If `index.php` lives elsewhere (`www\shop\another_folder\index.php`): Sites > **Settings** on the project > Web folder, or `ds project root shop another_folder`. The Sites page points it out when it finds an index file in a subfolder |
-| Give a project its own versions | Sites > **Versions** on the project (e.g. PHP 7.4 + MySQL 5.7, or Node 18), then pick it in Overview > **Project** (or the tray's Project menu, or `ds project use shop`). Start all then uses its versions; "Default versions" goes back to yours |
-| Toggle a PHP extension | PHP page > Extensions |
-| php/composer/node/mysql in any terminal | Tools > PATH > Add |
-| Terminal with everything on PATH | Overview > **Terminal** |
-| See caught emails | Overview > **Mail inbox** (Mailpit) |
+| Switch PHP / MySQL / Node version | Version dropdown on the Overview, or the Install page ("Make it the main version") |
+| Run one site on another PHP, next to the others | Sites > the site > **PHP for this site** (`ds site erp php php-7.4.33-ts`). It gets its own pool of php-cgi processes, with that version's php.ini and extensions; every other site keeps the main PHP. Any number of versions at once |
+| Open one site from other devices by IP address | Sites > the site > **Network port**, e.g. 8001 (`ds site erp port 8001`): it is then also at `http://<this PC's IP>:8001/`, on its own PHP. Only that site is opened to the network. If another device can't connect, Windows Firewall is blocking the port |
+| Give a site environment values (e.g. `APP_ENV=maktaba`, so Laravel reads `.env.maktaba`) | Sites > the site > **Environment** (`ds site pos env APP_ENV=maktaba`). "What is this?" there explains it |
+| Serve a project from another folder | By default a project is served from `public\` if it has one, else from its own folder. If `index.php` lives elsewhere (`www\shop\another_folder\index.php`): Sites > the site > Web folder, or `ds project root shop another_folder`. The Sites page points it out when it finds an index file in a subfolder |
+| Give a project its own versions | Sites > the site > **Versions for this project** (e.g. PHP 7.4 + MySQL 5.7, or Node 18), then **Switch to this project** (or Overview > Versions from, the tray's Project menu, `ds project use shop`). Start all then uses its versions; "Default versions" goes back to yours |
+| Toggle a PHP extension | PHP page > Extensions (pick the version first when several run) |
+| php/composer/node/mysql in any terminal | Tools > PATH > Add to PATH |
+| Terminal with everything on PATH | **Terminal** at the bottom of the sidebar, or Sites > the site > Terminal |
+| See caught emails | **Mail inbox** at the bottom of the sidebar (Mailpit) |
 | Show a site to someone | Sites > Share (needs an ngrok authtoken in Settings) |
 | Open sites from your phone on the same Wi-Fi | Tools > Other devices on your network (`ds lan on`). Off by default, so nobody else on the network can see your projects |
 | Back up / restore databases | Databases page |
@@ -95,7 +100,10 @@ Settings); right-clicking the tray icon gives the same actions while the window 
 Command line: `ds start`, `ds stop`, `ds reload`, `ds status`, `ds new Laravel shop`,
 `ds use php php-8.4.27-ts`, `ds add php-8.5`, `ds db backup`, `ds lan on`, `ds doctor`, `ds --help`.
 Projects: `ds project` (list), `ds project set shop php php-7.4.33-ts`, `ds project use shop`,
-`ds project use none`. New versions: `ds discover`.
+`ds project use none`. A site's own PHP and values: `ds site erp php php-7.4.33-ts`,
+`ds site erp php default`, `ds site pos env APP_ENV=maktaba`, `ds site pos env --unset APP_ENV`,
+`ds site erp port 8001`, `ds site erp port none`. Backups: `ds db backup`, `ds db restore`.
+New versions: `ds discover`.
 
 Installing a version never switches to it; pick it in the Version dropdown
 (or `ds use`) when you're ready.
@@ -108,17 +116,20 @@ computer unless you ask for it:
 * Web servers, databases, caches and mail listen on 127.0.0.1 only. **Tools > Other devices on
   your network** opens the web servers to your network; then anyone on it can browse
   everything in `www` at this computer's IP address (`.env`, `.git` and other dotfiles are
-  never served, phpMyAdmin and phpinfo stay local).
+  never served, also not under their Windows short names; phpMyAdmin and phpinfo stay local).
 * The catch-all `localhost` site only answers to `localhost`, this computer's name or an IP
   address, so a web page
   can't reach your projects and phpMyAdmin through your browser by pointing its own domain at
   127.0.0.1 (DNS rebinding).
 * The local certificate authority can only vouch for your local names (`.test`, `localhost`,
-  your own host names) and 127.0.0.1. Its key is a plain file in `etc\ssl\ca\`; even copied,
-  it can't be used to impersonate real websites to this PC.
+  your own host names, each by its full name unless your host name template ends in a
+  name with two or more parts, like `{name}.dev.acme.com`) and 127.0.0.1. A template like
+  `{name}.dev` never makes it valid for a whole real top-level domain. Its key is a plain
+  file in `etc\ssl\ca\`; even copied, it can't be used to impersonate real websites to this PC.
 * Downloads are HTTPS only (redirects included) and checked against the publisher's checksum
-  where one exists. MySQL 8.0+, PHP 7.0-7.3, PostgreSQL, Apache, Nginx, ngrok and VS Code
-  publish none that devstack can use.
+  where one exists; the Install page says which. These publish none that devstack can use:
+  PHP 7.0-7.3, Apache, Nginx, MySQL 8.0 / 8.4 / 9.x, PostgreSQL, ngrok, VS Code,
+  phpMyAdmin 6, the WordPress download, and GitHub downloads without a published digest.
 * The one thing done with admin rights is editing devstack's own block in the hosts file, by
   a helper that accepts nothing but `127.0.0.1 name` lines.
 
@@ -131,7 +142,8 @@ folder can use them. On a PC other people log in to, keep devstack inside your u
 
 * Extra settings: `usr\php.ini`, `usr\my.ini`, `usr\redis.conf`, `usr\postgresql.conf`
 * Extra Apache/Nginx config: any `*.conf` in `usr\apache\` or `usr\nginx\`
-* Per-site options (docroot, aliases, no SSL, another host name): `usr\sites.json`
+* Per-site options (docroot, aliases, no SSL, another host name, its own PHP, environment
+  values): `usr\sites.json`, e.g. `{"erp": {"php": "php-7.4.33-ts"}, "pos": {"env": {"APP_ENV": "maktaba"}}}`
 * Any app server (Django, Flask, Node, …) behind https://name.test: `usr\sites.json` →
   `{"myapp": {"proxy": 3000}}`
 * Replace a config template: put your copy in `usr\templates\` (same path as in `assets\templates\`)

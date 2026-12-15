@@ -31,7 +31,7 @@ pub fn defaults() -> Value {
         "ports": {"http": 80, "https": 443, "php": 10987, "php_fallback": 20987, "mysql": 3306,
                   "postgresql": 5432, "mongodb": 27017, "redis": 6379, "memcached": 11211,
                   "mailpit_smtp": 1025, "mailpit_ui": 8025},
-        "php": {"children": 10, "max_requests": 0, "build": "ts", "timezone": "UTC",
+        "php": {"children": 10, "site_children": 4, "max_requests": 0, "build": "ts", "timezone": "UTC",
                 "memory_limit": "512M", "upload_max_filesize": "256M", "post_max_size": "256M",
                 "max_execution_time": 300, "extensions": {}, "xdebug": false,
                 "auto_update": true, "auto_switch": false},
@@ -60,6 +60,60 @@ pub fn deep_merge(base: &mut Value, over: &Value) {
         }
         (b, o) => *b = o.clone(),
     }
+}
+
+/// The value at a dotted key ("php.memory_limit"), Null if any part is missing.
+pub fn get_dotted(v: &Value, key: &str) -> Value {
+    key.split('.').fold(v, |cur, k| cur.get(k).unwrap_or(&Value::Null)).clone()
+}
+
+/// The keys (from `keys`) whose value differs between two settings snapshots, with the edited
+/// value. An object-valued key such as "ports" is compared one member at a time, so changing
+/// one port yields only "ports.mysql". Used by the Settings page so that saving writes only
+/// what the user changed there, never stale copies of settings changed elsewhere meanwhile.
+pub fn changed_keys(original: &Value, edited: &Value, keys: &[&str]) -> Vec<(String, Value)> {
+    let mut out = vec![];
+    for k in keys {
+        let (a, b) = (get_dotted(original, k), get_dotted(edited, k));
+        match (&a, &b) {
+            (Value::Object(ao), Value::Object(bo)) => {
+                let mut members: Vec<&String> = ao.keys().chain(bo.keys()).collect();
+                members.sort();
+                members.dedup();
+                for m in members {
+                    let (x, y) = (ao.get(m.as_str()), bo.get(m.as_str()));
+                    if x != y {
+                        out.push((format!("{k}.{m}"), y.cloned().unwrap_or(Value::Null)));
+                    }
+                }
+            }
+            _ if a != b => out.push((k.to_string(), b)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Set a dotted key inside a JSON value, turning missing or non-object parents into objects.
+pub fn set_dotted(root: &mut Value, dotted: &str, value: Value) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    let Some((last, parents)) = parts.split_last() else { return };
+    let mut cur = root;
+    for part in parents {
+        if !cur.is_object() {
+            *cur = json!({});
+        }
+        let obj = cur.as_object_mut().expect("made an object above");
+        let entry = obj.entry(part.to_string()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        cur = entry;
+    }
+    if !cur.is_object() {
+        *cur = json!({});
+    }
+    cur.as_object_mut().expect("made an object above").insert(last.to_string(), value);
 }
 
 /// A JSON file merged over defaults. Interior mutability so it can live in a shared App.
@@ -107,9 +161,19 @@ impl JsonStore {
 
     pub fn load(&self) -> Result<()> {
         let mut merged = self.defaults.clone();
-        if let Ok(text) = fs::read_to_string(&self.path) {
+        // A missing file means defaults. Any other read error (the file is locked for a moment,
+        // the drive hiccups) is an error: treating it as empty and saving afterwards would
+        // wipe the settings or the process records.
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("couldn't read {}", self.path.display())),
+        };
+        if let Some(text) = text {
+            // Some editors (Notepad, PowerShell 5) start UTF-8 files with a byte-order mark.
+            let text = text.trim_start_matches('\u{feff}');
             if !text.trim().is_empty() {
-                let user: Value = serde_json::from_str(&text)
+                let user: Value = serde_json::from_str(text)
                     .with_context(|| format!("{} is not valid JSON", self.path.display()))?;
                 deep_merge(&mut merged, &user);
             }
@@ -173,16 +237,7 @@ impl JsonStore {
 
     /// Set a value without saving (call save() afterwards).
     pub fn put(&self, dotted: &str, value: Value) {
-        let mut data = self.lock();
-        let mut cur = &mut *data;
-        let parts: Vec<&str> = dotted.split('.').collect();
-        for part in &parts[..parts.len() - 1] {
-            if !cur.get(*part).map(Value::is_object).unwrap_or(false) {
-                cur[*part] = json!({});
-            }
-            cur = cur.get_mut(*part).unwrap();
-        }
-        cur[parts[parts.len() - 1]] = value;
+        set_dotted(&mut self.lock(), dotted, value);
     }
 
     /// Set and save. Picks up outside changes first so they aren't overwritten.
@@ -207,6 +262,11 @@ pub struct ProcRec {
     pub url: Option<String>,
 }
 
+thread_local! {
+    /// See `State::read_once`.
+    static STATE_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runtime state shared by the GUI and the CLI (both can run at once), so it is re-read
 /// before every change.
 pub struct State {
@@ -215,39 +275,78 @@ pub struct State {
 }
 
 impl State {
+    /// Opens tmp/state.json. A file that isn't valid JSON (a crash mid-write, a bad hand edit)
+    /// is moved aside to state.json.bad instead of keeping devstack from starting.
     pub fn open(path: PathBuf) -> Result<Self> {
-        Ok(State { store: JsonStore::open(path, json!({"procs": {}}))?, write: Mutex::new(()) })
+        let store = match JsonStore::open(path.clone(), json!({"procs": {}})) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = fs::rename(&path, path.with_extension("json.bad"));
+                JsonStore::open(path, json!({"procs": {}}))?
+            }
+        };
+        Ok(State { store, write: Mutex::new(()) })
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Readers take the same lock as writers: re-reading the file between another thread's
+    /// put and save would throw that thread's change away.
+    /// Run `f` with the state file read once, on this thread only: every `procs` / `value`
+    /// call inside uses that copy instead of re-reading the file (the window's snapshot asks
+    /// dozens of times). Writes, and other threads, are not affected.
+    pub fn read_once<R>(&self, f: impl FnOnce() -> R) -> R {
+        {
+            let _g = self.guard();
+            let _ = self.store.load();
+        }
+        STATE_FROZEN.with(|c| c.set(true));
+        let r = f();
+        STATE_FROZEN.with(|c| c.set(false));
+        r
+    }
+
+    fn fresh(&self) {
+        if !STATE_FROZEN.with(std::cell::Cell::get) {
+            let _ = self.store.load();
+        }
     }
 
     pub fn procs(&self, sid: &str) -> Vec<ProcRec> {
-        let _ = self.store.load();
-        serde_json::from_value(self.store.get(&format!("procs.{sid}"))).unwrap_or_default()
+        let _g = self.guard();
+        self.fresh();
+        // Looked up as one key, not a dotted path: pool ids hold a version ("php:php-8.4.10").
+        self.store.get("procs").get(sid).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
     }
 
     pub fn set_procs(&self, sid: &str, recs: &[ProcRec]) -> Result<()> {
-        let _g = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.guard();
         let _ = self.store.load();
-        let mut procs = self.store.get("procs");
-        if !procs.is_object() {
-            procs = json!({});
-        }
+        let mut procs = match self.store.get("procs") {
+            Value::Object(o) => o,
+            _ => serde_json::Map::new(),
+        };
         if recs.is_empty() {
-            procs.as_object_mut().unwrap().remove(sid);
+            procs.remove(sid);
         } else {
-            procs[sid] = serde_json::to_value(recs)?;
+            procs.insert(sid.to_string(), serde_json::to_value(recs)?);
         }
-        self.store.put("procs", procs);
+        self.store.put("procs", Value::Object(procs));
         self.store.save()
     }
 
     pub fn value(&self, key: &str) -> Value {
-        let _ = self.store.load();
+        let _g = self.guard();
+        self.fresh();
         self.store.get(key)
     }
 
     pub fn put(&self, key: &str, value: Value) -> Result<()> {
-        let _g = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.guard();
         let _ = self.store.load();
-        self.store.set(key, value)
+        self.store.put(key, value);
+        self.store.save()
     }
 }

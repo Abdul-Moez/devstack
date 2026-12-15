@@ -10,7 +10,7 @@
 ;   * uninstall stops services and asks before deleting projects and databases
 
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
@@ -121,8 +121,14 @@ Name: "{autoprograms}\devstack"; Filename: "{app}\devstack.exe"
 Name: "{autodesktop}\devstack"; Filename: "{app}\devstack.exe"; Tasks: desktopicon
 
 [Run]
+; Only this Windows account (plus SYSTEM and Administrators) may read or change the folder.
+; A folder made in a drive's root otherwise lets every account on the PC replace devstack's
+; programs and read its passwords and the local CA's key.
+Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /inheritance:r /grant:r ""{%USERDOMAIN}\{username}:(OI)(CI)F"" ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"""; StatusMsg: "Keeping the folder private to your account..."; Flags: runhidden waituntilterminated
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Check: VcRedistDownloaded; Flags: shellexec waituntilterminated
-Filename: "{app}\ds.exe"; Parameters: "setup --pause-on-error --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: HasPackages; Flags: waituntilterminated
+; A silent install must never wait for a key press when a download fails.
+Filename: "{app}\ds.exe"; Parameters: "setup --pause-on-error --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: HasPackages and not WizardSilent; Flags: waituntilterminated
+Filename: "{app}\ds.exe"; Parameters: "setup --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: HasPackages and WizardSilent; Flags: runhidden waituntilterminated
 Filename: "{app}\ds.exe"; Parameters: "path add"; Tasks: addpath; Flags: runhidden waituntilterminated
 Filename: "{app}\ds.exe"; Parameters: "autostart on"; Tasks: autostart; Flags: runhidden waituntilterminated
 Filename: "{app}\devstack.exe"; Description: "Open devstack now"; Flags: postinstall nowait skipifsilent runasoriginaluser
@@ -152,6 +158,24 @@ begin
   Result := VcDownloaded;
 end;
 
+function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+{ The runtime installer is run with admin rights, so it has to be Microsoft's: its
+  Authenticode signature must be valid and name Microsoft Corporation. }
+function SignedByMicrosoft(FileName: String): Boolean;
+var
+  Code: Integer;
+  Script: String;
+begin
+  Script := '$s = Get-AuthenticodeSignature -LiteralPath $env:DS_CHECK_FILE; ' +
+            'if ($s.Status -eq ''Valid'' -and $s.SignerCertificate.Subject -match ''O=Microsoft Corporation'') { exit 0 } else { exit 1 }';
+  SetEnvironmentVariable('DS_CHECK_FILE', FileName);
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+                 '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
+                 '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
 procedure InitializeWizard;
 begin
   VcPage := CreateDownloadPage('Visual C++ runtime', 'Apache, PHP and MySQL need the Microsoft Visual C++ runtime.', nil);
@@ -175,7 +199,11 @@ begin
     try
       try
         VcPage.Download;
-        VcDownloaded := True;
+        if SignedByMicrosoft(ExpandConstant('{tmp}\vc_redist.x64.exe')) then
+          VcDownloaded := True
+        else
+          SuppressibleMsgBox('The downloaded Visual C++ runtime is not signed by Microsoft, so it was not run.' + #13#10 +
+                             'Install it yourself from https://aka.ms/vc14/vc_redist.x64.exe', mbError, MB_OK, IDOK);
       except
         MsgBox('The Visual C++ runtime could not be downloaded (' + GetExceptionMessage + ').' + #13#10 +
                'Install it later from https://aka.ms/vc14/vc_redist.x64.exe', mbInformation, MB_OK);
@@ -282,10 +310,12 @@ begin
     App := ExpandConstant('{app}');
     if DirExists(App + '\www') or DirExists(App + '\data') or DirExists(App + '\bin') then
     begin
-      if MsgBox('Also delete devstack''s folders in ' + App + '?' + #13#10 + #13#10 +
+      { Suppressible: a silent uninstall (/SUPPRESSMSGBOXES) must not wait for a click, and
+        then keeps everything (IDNO). }
+      if SuppressibleMsgBox('Also delete devstack''s folders in ' + App + '?' + #13#10 + #13#10 +
                 'This deletes your projects (www), databases (data), backups and downloaded tools ' +
                 '(bin, etc, logs, tmp, usr, backup, settings.json). Other files in the folder are kept.' + #13#10 +
-                'Choose No to keep everything.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+                'Choose No to keep everything.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       begin
         DeleteDevstackItem(App + '\bin');
         DeleteDevstackItem(App + '\etc');

@@ -12,6 +12,17 @@ pub enum DsError {
     /// Quick add / download problems.
     #[error("{0}")]
     Package(String),
+    /// A service couldn't start because another program holds its port.
+    #[error("{name}: port {port} is already in use by {owner}. Stop that program or change the port in Settings.")]
+    PortInUse { sid: String, name: String, port: u16, owner: String },
+}
+
+/// (service id, port, owner) if `e` is a "port in use" error.
+pub fn port_in_use(e: &anyhow::Error) -> Option<(&str, u16, &str)> {
+    match e.downcast_ref::<DsError>() {
+        Some(DsError::PortInUse { sid, port, owner, .. }) => Some((sid.as_str(), *port, owner.as_str())),
+        _ => None,
+    }
 }
 
 pub fn service_err(msg: impl Into<String>) -> anyhow::Error {

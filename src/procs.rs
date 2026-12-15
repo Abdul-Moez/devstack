@@ -28,15 +28,23 @@ static CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 static SNAPSHOT: Mutex<Option<(Instant, System)>> = Mutex::new(None);
 const SNAPSHOT_TTL: Duration = Duration::from_millis(500);
 
+/// Marks the process list as out of date (the next check refreshes it), keeping the System.
 fn invalidate_snapshot() {
-    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let old = Instant::now().checked_sub(SNAPSHOT_TTL * 2);
+    match (guard.as_mut(), old) {
+        (Some((at, _)), Some(old)) => *at = old,
+        _ => *guard = None,
+    }
 }
 
 fn with_snapshot<R>(f: impl FnOnce(&System) -> R) -> R {
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = guard.as_ref().is_some_and(|(at, _)| at.elapsed() < SNAPSHOT_TTL);
     if !fresh {
-        let mut sys = System::new();
+        // The same System is refreshed, not rebuilt: a new one opens a handle to every
+        // process on the machine again, which was most of the window's idle CPU.
+        let mut sys = guard.take().map_or_else(System::new, |(_, s)| s);
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
         *guard = Some((Instant::now(), sys));
     }

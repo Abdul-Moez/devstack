@@ -78,6 +78,20 @@ enum Cmd {
     ///   ds project root <name> <folder|default>          the folder inside the project that holds index.php
     #[command(verbatim_doc_comment)]
     Project { action: Option<String>, name: Option<String>, tool: Option<String>, version: Option<String> },
+    /// A site's own PHP version and environment values.
+    ///   ds site <name>                            show them
+    ///   ds site <name> php <version|default>      run the site on its own PHP (default = the main PHP)
+    ///   ds site <name> env NAME=value             set a value (repeat to set several)
+    ///   ds site <name> env --unset NAME           remove a value
+    ///   ds site <name> port <number|none>         also serve it at http://<this PC's IP>:<number>
+    #[command(verbatim_doc_comment)]
+    Site {
+        name: String,
+        action: Option<String>,
+        values: Vec<String>,
+        #[arg(long)]
+        unset: Option<String>,
+    },
     /// Look for new versions of every tool (and new Laravel majors) now.
     Discover,
     /// Use an existing Laragon's projects, installed versions and databases (in place).
@@ -115,17 +129,31 @@ enum Cmd {
 enum DbCmd {
     Create { name: String },
     List,
-    Password { new: String },
+    /// Change the root password. Leave the password out to type it (keeps it out of the
+    /// command history and the process list).
+    Password { new: Option<String> },
     /// Tell devstack the root password the databases already have (nothing changes on the server).
     #[command(name = "known-password")]
-    KnownPassword { password: String },
+    KnownPassword { password: Option<String> },
     Backup,
+    /// Load a backup back into MySQL: the newest finished one, or the folder given
+    /// (a folder name inside backup\mysql, or a full path).
+    Restore { folder: Option<PathBuf> },
     Recover,
 }
 
 fn log(msg: &str) {
     println!("{msg}");
     let _ = std::io::stdout().flush();
+}
+
+/// One line from stdin, without its line ending (spaces inside are kept).
+fn read_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn confirm(question: &str) -> bool {
@@ -217,6 +245,11 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                 log(&format!("  [{}] {:<11} {:<14} {:<34} {port}", if s.enabled(app) { "on " } else { "off" }, s.name(), st,
                              v.map(|v| v.name).unwrap_or_else(|| "-".into())));
             }
+            for p in crate::services::extra_pools(app, &app.sites()) {
+                let st = if crate::services::extra_pool_running(app, &p.version.name) { "running" } else { "stopped" };
+                log(&format!("  [own] {:<11} {:<14} {:<34} {}  ({})", format!("PHP {}", p.version.number()), st, p.version.name,
+                             crate::services::port_range(&p.ports), p.sites.join(", ")));
+            }
             if let Some(r) = share::running(app) {
                 log(&format!("  sharing {} at {}", r.site.unwrap_or_default(), r.url.unwrap_or_default()));
             }
@@ -298,8 +331,59 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
             Some(other) => return Err(anyhow!("Unknown action '{other}'. Use: ds project | use | set | root")),
         },
         Cmd::Sites => {
-            for s in app.sites() {
-                log(&format!("  {:<40} {}", s.url(), s.docroot.display()));
+            let (sites, skipped) = crate::sites::discover_all(app);
+            for s in sites {
+                let php = s.php.as_deref().map(|p| format!("  [{p}]")).unwrap_or_default();
+                log(&format!("  {:<40} {}{php}", s.url(), s.docroot.display()));
+            }
+            for k in skipped {
+                log(&format!("  not served: {} ({})", k.folder, k.reason));
+            }
+        }
+        Cmd::Site { name, action, values, unset } => {
+            let site = app.sites().into_iter().find(|s| s.name == name || s.host == name).ok_or_else(|| anyhow!("No site called {name} in www."))?;
+            match action.as_deref() {
+                None => {
+                    log(&format!("{}: PHP {}", site.host, site.php.as_deref().unwrap_or("follows the main PHP")));
+                    if let Some(p) = site.port {
+                        log(&format!("  also on port {p} for your network"));
+                    }
+                    for (k, v) in &site.env {
+                        log(&format!("  {k} = {v}"));
+                    }
+                }
+                Some("php") => {
+                    let v = values.first().ok_or_else(|| anyhow!("Use: ds site <name> php <version|default>"))?;
+                    let pin = if v == "default" { None } else { Some(v.as_str()) };
+                    let mut set = crate::sites::SiteSettings::of(&site);
+                    set.php = pin.map(str::to_string);
+                    app.save_site(&site.name, &set, &log)?;
+                }
+                Some("env") => {
+                    let mut env = site.env.clone();
+                    if let Some(k) = unset {
+                        env.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
+                    }
+                    for pair in &values {
+                        let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("Use NAME=value, e.g. APP_ENV=maktaba"))?;
+                        env.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+                        env.push((k.to_string(), v.to_string()));
+                    }
+                    let mut set = crate::sites::SiteSettings::of(&site);
+                    set.env = env;
+                    app.save_site(&site.name, &set, &log)?;
+                }
+                Some("port") => {
+                    let v = values.first().ok_or_else(|| anyhow!("Use: ds site <name> port <number|none>"))?;
+                    let mut set = crate::sites::SiteSettings::of(&site);
+                    set.port = if matches!(v.as_str(), "none" | "off" | "0") {
+                        None
+                    } else {
+                        Some(v.parse().map_err(|_| anyhow!("{v} isn't a port number."))?)
+                    };
+                    app.save_site(&site.name, &set, &log)?;
+                }
+                Some(other) => return Err(anyhow!("Unknown action '{other}'. Use: ds site <name> | php | env | port")),
             }
         }
         Cmd::Versions { tool } => {
@@ -368,7 +452,7 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
             match action.as_deref() {
                 Some(a @ ("on" | "off")) => {
                     let n = name.ok_or_else(|| anyhow!("Which extension?"))?;
-                    app.toggle_extension(&n, a == "on", &log)?;
+                    app.toggle_extension(&n, a == "on", None, &log)?;
                 }
                 Some(_) => return Err(anyhow!("Use: ds ext on <name> | ds ext off <name>")),
                 None => {
@@ -394,13 +478,26 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                         log(&format!("  {d}"));
                     }
                 }
-                DbCmd::Password { new } => t.change_root_password(&new, &log)?,
-                DbCmd::KnownPassword { password } => t.remember_root_password(&password, &log)?,
+                DbCmd::Password { new } => t.change_root_password(&new.map_or_else(|| read_line("New root password: "), Ok)?, &log)?,
+                DbCmd::KnownPassword { password } => {
+                    t.remember_root_password(&password.map_or_else(|| read_line("Root password: "), Ok)?, &log)?
+                }
                 DbCmd::Backup => database::auto_backup(app, &log, true)?,
+                DbCmd::Restore { folder } => {
+                    let base = app.paths.backup.join("mysql");
+                    let dir = match folder {
+                        Some(f) if f.is_absolute() => f,
+                        Some(f) => base.join(f),
+                        None => database::newest_backup(&base).ok_or_else(|| anyhow!("There is no finished backup in {}.", base.display()))?,
+                    };
+                    if confirm(&format!("Load the backup in {} into MySQL? Databases with the same names are replaced.", dir.display())) {
+                        t.restore(&dir, &log)?;
+                    }
+                }
                 DbCmd::Recover => {
                     if confirm("Move the current MySQL data folder aside and start with an empty one?") {
                         if let Some(newest) = t.recover(&log)? {
-                            if confirm(&format!("Restore the backup from {}?", newest.file_name().unwrap().to_string_lossy())) {
+                            if confirm(&format!("Restore the backup from {}?", newest.display())) {
                                 t.restore(&newest, &log)?;
                             }
                         }
@@ -489,33 +586,7 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
 
 /// Download the chosen packages, enable the services they belong to, pick the web server.
 fn setup(app: &App, ids: &[String], pause_on_error: bool) -> Result<i32> {
-    let mut failed = vec![];
-    let mut tools = vec![];
-    for id in ids.iter().filter(|i| !i.trim().is_empty()) {
-        log(&format!("\n=== {id}"));
-        match packages::find(app, id).and_then(|p| {
-            packages::install(app, &p, &log)?;
-            Ok(p.tool)
-        }) {
-            Ok(tool) => tools.push(tool),
-            Err(e) => {
-                log(&format!("FAILED: {e:#}"));
-                failed.push(id.clone());
-            }
-        }
-    }
-    for s in app.services() {
-        if tools.iter().any(|t| t == s.tool()) && !matches!(s.id(), "apache" | "nginx" | "php") {
-            s.set_enabled(app, true)?;
-        }
-    }
-    let has = |t: &str| tools.iter().any(|x| x == t);
-    if has("nginx") && !has("apache") {
-        app.settings.set("web_server", serde_json::json!("nginx"))?;
-    } else if has("apache") {
-        app.settings.set("web_server", serde_json::json!("apache"))?;
-    }
-    app.generate(&log)?;
+    let failed = packages::install_set(app, ids, &log)?;
     if failed.is_empty() {
         log("\nAll done. Open devstack and click Start All.");
         Ok(0)

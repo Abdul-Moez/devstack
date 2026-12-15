@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>devstack: UI redesign proposal</title>
+<style>
+:root{
+  /* Warm-tinted neutrals (hue of the signal orange, very low chroma). sRGB hex so they map 1:1 to egui Color32. */
+  --canvas:#121110; --surface:#1a1917; --raised:#23211f; --hover:#2b2927; --pressed:#34312e;
+  --line:#2e2c29; --line-strong:#4a4743;
+  --text:#efece8; --text-2:#b5b0a9; --text-3:#8c877f;
+  --signal:#ff8a3d; --signal-hi:#ffa063; --signal-down:#e6762c; --on-signal:#1f0e02; --signal-wash:rgba(255,138,61,.13);
+  --run:#4ade80; --warn:#f5c542; --err:#f87171; --err-wash:rgba(248,113,113,.10); --warn-wash:rgba(245,197,66,.10);
+  --ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+  --icons:"Segoe Fluent Icons","Segoe MDL2 Assets";
+  /* spacing scale, base 4 */
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:20px; --s6:24px; --s8:32px;
+  --ease:cubic-bezier(.16,1,.3,1);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%}
+body{background:#2a2c30;font:14px/1.4 var(--ui);color:var(--text);overflow:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit}
+::selection{background:rgba(255,138,61,.35)}
+
+/* ---------- the mockup's own bar (not part of devstack) ---------- */
+.demo{position:fixed;inset:0 0 auto 0;height:46px;display:flex;align-items:center;gap:10px;padding:0 16px;background:#f4f4f5;color:#27272a;font-size:13px;border-bottom:1px solid #d4d4d8;z-index:10;white-space:nowrap}
+.demo b{font-weight:600;margin-right:6px}
+.demo .sp{flex:1}
+.demo button{background:#fff;border:1px solid #c4c4cc;border-radius:6px;padding:4px 10px;cursor:pointer;color:#27272a}
+.demo button:hover{background:#e4e4e7}
+.demo button[aria-pressed=true]{background:#27272a;color:#fff;border-color:#27272a}
+.demo .hint{color:#52525b}
+.stage{position:fixed;inset:46px 0 0 0;display:flex;align-items:center;justify-content:center}
+.window{width:1142px;height:793px;flex:none;border:1px solid #4a4a4a;box-shadow:0 24px 70px rgba(0,0,0,.55);background:var(--canvas);overflow:hidden;transform-origin:center}
+.titlebar{height:31px;background:#1f1f1f;display:flex;align-items:center;color:#fff;font-size:12px;user-select:none}
+.titlebar .logo{width:14px;height:14px;margin:0 8px 0 10px;display:grid;gap:2px}
+.titlebar .logo i{background:#8c877f;border-radius:1px}
+.titlebar .t{flex:1}
+.titlebar .wc{width:46px;height:31px;display:flex;align-items:center;justify-content:center;font:10px var(--icons)}
+
+/* ---------- shell ---------- */
+.app{display:flex;height:760px;cursor:default}
+.side{width:212px;flex:none;background:var(--surface);border-right:1px solid var(--line);padding:var(--s4) var(--s3);display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 8px var(--s4)}
+.brand .mark{width:26px;height:26px;display:grid;gap:3px}
+.brand .mark i{background:var(--raised);border:1px solid var(--line-strong);border-radius:2px;position:relative}
+.brand .mark i::after{content:"";position:absolute;right:3px;top:50%;width:3px;height:3px;margin-top:-1.5px;border-radius:50%;background:var(--run)}
+.brand .mark i:last-child::after{background:var(--signal)}
+.brand .n{font-weight:600;font-size:16px;letter-spacing:-.01em}
+.brand .v{font-size:12px;color:var(--text-3)}
+.navgroup{display:flex;flex-direction:column;gap:2px;padding:var(--s2) 0}
+.navgroup + .navgroup{border-top:1px solid var(--line)}
+.nav{height:34px;border:0;background:transparent;border-radius:7px;display:flex;align-items:center;gap:10px;padding:0 10px;color:var(--text-2);cursor:pointer;text-align:left;width:100%;font-size:14px}
+.nav .ic{width:18px;font:15px var(--icons);color:var(--text-3)}
+.nav .ct{margin-left:auto;font-size:12px;color:var(--text-3);font-variant-numeric:tabular-nums}
+.nav:hover{background:var(--raised);color:var(--text)}
+.nav[aria-current=page]{background:var(--raised);color:var(--text);font-weight:600}
+.nav[aria-current=page] .ic{color:var(--signal)}
+.sidefoot{margin-top:auto;border-top:1px solid var(--line);padding-top:var(--s2);display:flex;flex-direction:column;gap:2px}
+.sidefoot .lbl{font-size:12px;color:var(--text-3);padding:4px 10px 2px}
+.quick{height:30px;border:0;background:transparent;border-radius:7px;display:flex;align-items:center;gap:10px;padding:0 10px;color:var(--text-2);cursor:pointer;width:100%;font-size:13px;text-align:left}
+.quick .ic{width:18px;font:14px var(--icons);color:var(--text-3)}
+.quick .k{margin-left:auto;font:11px var(--mono);color:var(--text-3)}
+.quick:hover{background:var(--raised);color:var(--text)}
+
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+
+/* ---------- control strip: on every page ---------- */
+.strip{height:54px;flex:none;display:flex;align-items:center;gap:var(--s3);padding:0 var(--s6);border-bottom:1px solid var(--line);background:var(--canvas)}
+.lights{display:flex;gap:5px;padding:7px 9px;background:var(--surface);border:1px solid var(--line);border-radius:7px}
+.lights button{width:10px;height:10px;border-radius:50%;border:0;padding:0;background:#2e2c29;box-shadow:inset 0 0 0 1px var(--line-strong);cursor:pointer}
+.lights button.on{background:var(--run);box-shadow:0 0 0 2px rgba(74,222,128,.18)}
+.lights button.err{background:var(--err);box-shadow:0 0 0 2px rgba(248,113,113,.2)}
+.lights button.warn{background:var(--warn);box-shadow:0 0 0 2px rgba(245,197,66,.2)}
+.strip .say{font-weight:600}
+.strip .more{color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.strip .more.bad{color:var(--err)}
+.strip .sp{flex:1}
+
+.page{flex:1;min-height:0;overflow-y:auto;padding:var(--s6) var(--s6) var(--s8)}
+.page::-webkit-scrollbar,.scroll::-webkit-scrollbar{width:8px}
+.page::-webkit-scrollbar-thumb,.scroll::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:4px;border:2px solid var(--canvas)}
+.page[hidden]{display:none}
+
+/* ---------- type roles ---------- */
+h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.015em;line-height:1.25}
+h2{margin:var(--s8) 0 var(--s2);font-size:15px;font-weight:600}
+.lead{color:var(--text-2);margin:2px 0 0;max-width:68ch}
+.muted{color:var(--text-2)} .faint{color:var(--text-3)} .small{font-size:12.5px}
+.data{font:12.5px var(--mono);font-variant-numeric:tabular-nums}
+.head{display:flex;align-items:flex-start;gap:var(--s4);margin-bottom:var(--s5)}
+.head .l{flex:1;min-width:0}
+.row{display:flex;align-items:center;gap:var(--s2)}
+.sp{flex:1}
+
+/* ---------- controls ---------- */
+.btn{height:32px;border-radius:7px;padding:0 13px;display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line-strong);background:var(--raised);color:var(--text);cursor:pointer;white-space:nowrap;flex:none;transition:background .12s var(--ease),border-color .12s var(--ease)}
+.btn .ic{font:13px var(--icons);color:var(--text-2)}
+.btn:hover{background:var(--hover)} .btn:active{background:var(--pressed)}
+.btn.primary{background:var(--signal);border-color:var(--signal);color:var(--on-signal);font-weight:600}
+.btn.primary .ic{color:var(--on-signal)}
+.btn.primary:hover{background:var(--signal-hi);border-color:var(--signal-hi)} .btn.primary:active{background:var(--signal-down)}
+.btn.quiet{background:transparent;border-color:transparent;color:var(--text-2)}
+.btn.quiet:hover{background:var(--raised);color:var(--text)}
+.btn.sm{height:28px;padding:0 10px;font-size:13px}
+.btn.danger{color:var(--err);border-color:rgba(248,113,113,.4);background:transparent}
+.btn.danger:hover{background:var(--err-wash)}
+.btn:disabled{opacity:.45;cursor:default;pointer-events:none}
+.link{background:none;border:0;padding:0;color:var(--text);cursor:pointer;text-decoration:underline;text-decoration-color:var(--line-strong);text-underline-offset:3px}
+.link:hover{text-decoration-color:var(--signal)}
+:is(button,input,select,[tabindex]):focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+
+.field,.select{height:32px;background:var(--surface);border:1px solid var(--line-strong);border-radius:7px;padding:0 10px;color:var(--text);font:14px var(--ui);min-width:0}
+.field:hover,.select:hover{border-color:var(--text-3)}
+.field.mono{font:13px var(--mono)}
+.field.bad{border-color:var(--err)}
+.select{appearance:none;padding-right:28px;background-image:linear-gradient(45deg,transparent 50%,var(--text-2) 50%),linear-gradient(135deg,var(--text-2) 50%,transparent 50%);background-position:calc(100% - 15px) 14px,calc(100% - 10px) 14px;background-size:5px 5px;background-repeat:no-repeat;cursor:pointer}
+.select option{background:var(--surface)}
+.unit{display:inline-flex}
+.unit .field{border-radius:7px 0 0 7px;width:84px;text-align:right;font-variant-numeric:tabular-nums}
+.unit .select{border-radius:0 7px 7px 0;border-left:0}
+.msg{font-size:12.5px;margin-top:4px}
+.msg.bad{color:var(--err)} .msg.ok{color:var(--text-2)} .msg.warn{color:var(--warn)}
+
+.switch{width:36px;height:20px;border-radius:10px;border:1px solid var(--line-strong);background:var(--surface);position:relative;cursor:pointer;flex:none;padding:0}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--text-3);transition:transform .15s var(--ease)}
+.switch[aria-checked=true]{background:var(--text);border-color:var(--text)}
+.switch[aria-checked=true]::after{background:var(--canvas);transform:translateX(16px)}
+
+.seg{display:inline-flex;background:var(--surface);border:1px solid var(--line-strong);border-radius:8px;padding:2px;gap:2px;flex:none}
+.seg button{height:26px;padding:0 12px;border:0;border-radius:6px;background:transparent;color:var(--text-2);cursor:pointer;font-size:13px}
+.seg button:hover{color:var(--text)}
+.seg button[aria-pressed=true]{background:var(--hover);color:var(--text);font-weight:600;box-shadow:inset 0 0 0 1px var(--line-strong)}
+
+.tabs{display:flex;gap:var(--s5);border-bottom:1px solid var(--line);margin-bottom:var(--s4)}
+.tabs button{border:0;background:none;padding:0 0 9px;color:var(--text-2);cursor:pointer;position:relative}
+.tabs button:hover{color:var(--text)}
+.tabs button[aria-selected=true]{color:var(--text);font-weight:600}
+.tabs button[aria-selected=true]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--signal)}
+
+.light{width:9px;height:9px;border-radius:50%;background:#2e2c29;box-shadow:inset 0 0 0 1px var(--line-strong);flex:none;display:inline-block}
+.light.on{background:var(--run);box-shadow:0 0 0 3px rgba(74,222,128,.16)}
+.light.err{background:var(--err);box-shadow:0 0 0 3px rgba(248,113,113,.18)}
+.light.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(245,197,66,.18)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:5px;font-size:12px;color:var(--text-2);background:var(--raised);white-space:nowrap}
+.tag.run{color:var(--run);background:rgba(74,222,128,.10)}
+
+/* ---------- surfaces: one level only, no cards inside cards ---------- */
+.sheet{background:var(--surface);border:1px solid var(--line);border-radius:10px}
+.set{display:flex;align-items:center;gap:var(--s4);padding:11px var(--s4);min-height:54px}
+.set + .set{border-top:1px solid var(--line)}
+.set .l{flex:1;min-width:0}
+.set .t{font-weight:600}
+.set .d{font-size:12.5px;color:var(--text-2);margin-top:1px;max-width:62ch}
+.set .c{display:flex;align-items:center;gap:var(--s2);flex:none}
+
+/* ---------- overview table ---------- */
+table.svc{width:100%;border-collapse:collapse}
+.svc th{font-size:12px;font-weight:400;color:var(--text-3);text-align:left;padding:9px var(--s3);border-bottom:1px solid var(--line)}
+.svc td{padding:0 var(--s3);height:50px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+.svc tr:last-child td{border-bottom:0}
+.svc td:first-child,.svc th:first-child{padding-left:var(--s4)}
+.svc td:last-child{padding-right:var(--s4);text-align:right}
+.svc .nm{display:flex;align-items:center;gap:11px;font-weight:600}
+.svc .nm small{display:block;font-weight:400;font-size:12px;color:var(--text-3)}
+.svc tr.sub td{height:42px;background:rgba(255,255,255,.012)}
+.svc tr.sub .nm{padding-left:20px;font-weight:400}
+.svc tr.bad td{background:var(--err-wash)}
+.svc .st.on{color:var(--run)} .svc .st.err{color:var(--err)} .svc .st.off{color:var(--text-2)}
+.svc .select{height:28px;font-size:13px;background-position:calc(100% - 15px) 12px,calc(100% - 10px) 12px;max-width:190px}
+.note{display:flex;align-items:center;gap:var(--s2);padding:11px var(--s4);border-top:1px solid var(--line);color:var(--text-2);font-size:13px}
+.problem{display:flex;gap:var(--s3);align-items:flex-start;padding:var(--s3) var(--s4);border:1px solid rgba(248,113,113,.35);background:var(--err-wash);border-radius:10px;margin-bottom:var(--s4)}
+.problem .ic{font:16px var(--icons);color:var(--err);margin-top:1px}
+.problem .t{font-weight:600}
+.log{font:12.5px/1.65 var(--mono);color:var(--text-2);padding:var(--s3) var(--s4);white-space:pre-wrap}
+.log .tm{color:var(--text-3)} .log .e{color:var(--err)} .log .w{color:var(--warn)}
+.empty{padding:44px var(--s6);text-align:center}
+.empty .t{font-size:16px;font-weight:600}
+.empty p{color:var(--text-2);max-width:52ch;margin:6px auto var(--s4)}
+
+/* ---------- sites: list + detail ---------- */
+.split{display:grid;grid-template-columns:330px 1fr;gap:var(--s4);height:calc(100% - 62px);min-height:0}
+.list{display:flex;flex-direction:column;min-height:0}
+.list .scroll{overflow-y:auto;flex:1}
+.siterow{display:flex;align-items:center;gap:var(--s3);padding:10px var(--s3);border:0;border-bottom:1px solid var(--line);background:transparent;width:100%;text-align:left;cursor:pointer}
+.siterow:hover{background:var(--raised)}
+.siterow[aria-selected=true]{background:var(--signal-wash)}
+.siterow .h{font-weight:600}
+.siterow .m{font-size:12.5px;color:var(--text-2)}
+.siterow .r{margin-left:auto;display:flex;gap:4px}
+.detail{overflow-y:auto;padding:var(--s5)}
+.detail h3{margin:0;font-size:18px;font-weight:600}
+.detail .grp{padding:var(--s4) 0;border-top:1px solid var(--line)}
+.detail .grp:first-of-type{margin-top:var(--s4)}
+.detail .gt{font-weight:600}
+.detail .gd{font-size:12.5px;color:var(--text-2);margin:1px 0 var(--s2);max-width:60ch}
+.envrow{display:flex;align-items:center;gap:var(--s2);margin-top:6px}
+.explain{background:var(--raised);border-radius:8px;padding:var(--s3) var(--s4);margin-top:var(--s2);font-size:13px;color:var(--text-2)}
+.explain b{color:var(--text);font-weight:600}
+.savebar{position:sticky;bottom:calc(-1 * var(--s5));margin:var(--s4) calc(-1 * var(--s5)) calc(-1 * var(--s5));padding:var(--s3) var(--s5);background:var(--raised);border-top:1px solid var(--line-strong);display:flex;align-items:center;gap:var(--s2)}
+
+/* ---------- misc ---------- */
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{height:28px;border-radius:6px;padding:0 10px;border:1px solid var(--line-strong);background:transparent;color:var(--text-2);cursor:pointer;font:12.5px var(--mono);display:inline-flex;align-items:center;gap:6px}
+.chip:hover{background:var(--raised)}
+.chip[aria-pressed=true]{background:var(--raised);color:var(--text);border-color:var(--text-3)}
+.chip[aria-pressed=true]::before{content:"\E73E";font:10px var(--icons);color:var(--run)}
+.twocol{display:grid;grid-template-columns:190px 1fr;gap:var(--s4)}
+.pick{display:flex;align-items:center;gap:var(--s3);padding:10px var(--s4);cursor:pointer;border-top:1px solid var(--line)}
+.pick:first-child{border-top:0}
+.pick:hover{background:var(--raised)}
+.pick input{accent-color:var(--signal);width:16px;height:16px;margin:0}
+.pick .t{font-weight:600}
+.pick .d{font-size:12.5px;color:var(--text-2)}
+.pick:has(input:checked){background:var(--signal-wash)}
+.stick{position:sticky;bottom:calc(-1 * var(--s8));margin:var(--s4) calc(-1 * var(--s6)) calc(-1 * var(--s8));padding:var(--s3) var(--s6);background:var(--raised);border-top:1px solid var(--line-strong);display:flex;align-items:center;gap:var(--s2)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="demo">
+  <b>Redesign proposal</b>
+  <span class="hint">Sample data. Show a state:</span>
+  <button data-scn="running" aria-pressed="true">Running</button>
+  <button data-scn="problem" aria-pressed="false">Port conflict</button>
+  <button data-scn="stopped" aria-pressed="false">Stopped</button>
+  <button data-scn="first" aria-pressed="false">First run</button>
+  <span class="sp"></span>
+  <span class="hint">Click the sidebar, the lights, sites, tabs and switches.</span>
+</div>
+<div class="stage">
+<div class="window" id="win">
+  <div class="titlebar"><span class="logo"><i></i><i></i><i></i></span><span class="t">devstack</span><span class="wc">&#xE921;</span><span class="wc">&#xE922;</span><span class="wc">&#xE8BB;</span></div>
+  <div class="app">
+    <nav class="side" aria-label="Pages">
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><div><div class="n">devstack</div><div class="v">1.0.1</div></div></div>
+      <div class="navgroup">
+        <button class="nav" data-go="overview"><span class="ic">&#xE80F;</span>Overview</button>
+        <button class="nav" data-go="sites"><span class="ic">&#xE774;</span>Sites<span class="ct">4</span></button>
+      </div>
+      <div class="navgroup">
+        <button class="nav" data-go="php"><span class="ic">&#xE943;</span>PHP</button>
+        <button class="nav" data-go="databases"><span class="ic">&#xEE94;</span>Databases</button>
+        <button class="nav" data-go="install"><span class="ic">&#xE896;</span>Install</button>
+      </div>
+      <div class="navgroup">
+        <button class="nav" data-go="tools"><span class="ic">&#xE90F;</span>Tools</button>
+        <button class="nav" data-go="logs"><span class="ic">&#xE8FD;</span>Logs</button>
+        <button class="nav" data-go="settings"><span class="ic">&#xE713;</span>Settings</button>
+      </div>
+      <div class="sidefoot">
+        <div class="lbl">Open</div>
+        <button class="quick"><span class="ic">&#xE8A7;</span>localhost</button>
+        <button class="quick"><span class="ic">&#xE756;</span>Terminal</button>
+        <button class="quick"><span class="ic">&#xE715;</span>Mail inbox</button>
+        <button class="quick"><span class="ic">&#xE8B7;</span>www folder</button>
+      </div>
+    </nav>
+
+    <div class="main">
+      <div class="strip" id="strip"></div>
+
+      <!-- ============================== Overview ============================== -->
+      <section class="page" data-page="overview" id="pg-overview"></section>
+
+      <!-- ============================== Sites ============================== -->
+      <section class="page" data-page="sites" hidden style="overflow:hidden">
+        <div class="head">
+          <div class="l"><h1>Sites</h1><p class="lead">Every folder in www opens at https://name.test</p></div>
+          <input class="field" style="width:190px" placeholder="Filter sites" aria-label="Filter sites" id="sitefilter">
+          <button class="btn"><span class="ic">&#xE8B7;</span>Open www</button>
+          <button class="btn primary" data-go="new"><span class="ic">&#xE710;</span>New project</button>
+        </div>
+        <div class="split">
+          <div class="sheet list"><div class="scroll" id="sitelist" role="listbox" aria-label="Sites"></div></div>
+          <div class="sheet detail" id="sitedetail"></div>
+        </div>
+      </section>
+
+      <!-- ============================== New project ============================== -->
+      <section class="page" data-page="new" hidden>
+        <div class="head"><div class="l"><h1>New project</h1><p class="lead">Creates a folder in www with everything set up, then opens it in the browser.</p></div>
+          <button class="btn quiet" data-go="sites">Back to sites</button></div>
+        <label for="np" style="font-weight:600;display:block;margin-bottom:6px">Project name</label>
+        <input id="np" class="field" style="width:360px" value="invoice-app">
+        <div class="msg ok">Creates <span class="data">www/invoice-app</span> and opens at <span class="data">https://invoice-app.test</span></div>
+        <h2>Starting point</h2>
+        <div class="sheet" role="radiogroup" aria-label="Starting point">
+          <label class="pick"><input type="radio" name="rc"><div><div class="t">Blank</div><div class="d">An empty folder with an index.php</div></div></label>
+          <label class="pick"><input type="radio" name="rc" checked><div><div class="t">Laravel</div><div class="d">composer create-project laravel/laravel · needs PHP and Composer</div></div><span class="sp"></span><span class="tag">PHP</span></label>
+          <label class="pick"><input type="radio" name="rc"><div><div class="t">WordPress</div><div class="d">Latest WordPress, wp-config.php filled in</div></div><span class="sp"></span><span class="tag">PHP</span></label>
+          <label class="pick"><input type="radio" name="rc"><div><div class="t">Symfony</div><div class="d">composer create-project symfony/skeleton</div></div><span class="sp"></span><span class="tag">PHP</span></label>
+          <label class="pick"><input type="radio" name="rc"><div><div class="t">Django</div><div class="d">Virtualenv with django, and a dev server behind https://name.test</div></div><span class="sp"></span><span class="tag">Python</span></label>
+          <label class="pick"><input type="radio" name="rc"><div><div class="t">Flask</div><div class="d">Virtualenv with flask, and a dev server behind https://name.test</div></div><span class="sp"></span><span class="tag">Python</span></label>
+        </div>
+        <div class="row" style="margin-top:var(--s4)">
+          <button class="btn primary"><span class="ic">&#xE710;</span>Create project</button>
+          <span class="muted small">Uses PHP 8.6.0 and Composer 2.8. A database named invoice_app is created.</span>
+        </div>
+      </section>
+
+      <!-- ============================== PHP ============================== -->
+      <section class="page" data-page="php" hidden>
+        <div class="head"><div class="l"><h1>PHP</h1><p class="lead">Two versions are running side by side.</p></div>
+          <button class="btn" data-go="install"><span class="ic">&#xE896;</span>Install a version</button></div>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Main version</div><div class="d">Every site without its own PHP uses it. Thread-safe build: Apache loads it as a module.</div></div>
+            <div class="c"><select class="select" aria-label="Main version"><option>php-8.6.0-ts</option><option>php-8.4.16-ts</option><option>php-8.3.29-ts</option><option>php-7.4.33-ts</option></select></div></div>
+          <div class="set"><div class="l"><div class="t">php.ini additions</div><div class="d">Your own settings, added to the end of the generated php.ini</div></div>
+            <div class="c"><button class="btn"><span class="ic">&#xE70F;</span>Edit</button></div></div>
+          <div class="set"><div class="l"><div class="t">Limits and timezone</div><div class="d">512 MB memory · 64 MB uploads · 300 s · Asia/Karachi</div></div>
+            <div class="c"><button class="btn" data-go="settings">Change in Settings</button></div></div>
+        </div>
+        <h2>Running now</h2>
+        <div class="sheet">
+          <div class="set"><span class="light on"></span><div class="l"><div class="t">PHP 8.6.0 <span class="tag" style="margin-left:6px">Main</span></div><div class="d">Inside Apache · finance-shariah.test, pos.test, shop.test</div></div></div>
+          <div class="set"><span class="light on"></span><div class="l"><div class="t">PHP 7.4.33</div><div class="d">Own pool of 4 php-cgi processes on ports <span class="data">10997–11000</span> · erp.test</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE72C;</span>Restart</button></div></div>
+        </div>
+        <h2>Extensions</h2>
+        <div class="row" style="margin-bottom:var(--s3)">
+          <div class="seg" role="group" aria-label="Version"><button aria-pressed="true">PHP 8.6.0 · main</button><button aria-pressed="false">PHP 7.4.33</button></div>
+          <input class="field" style="width:200px" placeholder="Filter extensions" aria-label="Filter extensions" id="extfilter">
+          <span class="muted small">16 of 28 on. Changing one restarts Apache.</span>
+        </div>
+        <div class="chips" id="exts"></div>
+      </section>
+
+      <!-- ============================== Databases ============================== -->
+      <section class="page" data-page="databases" hidden>
+        <div class="head"><div class="l"><h1>Databases</h1><p class="lead">MySQL 8.4.7 is running on <span class="data">127.0.0.1:3306</span>.</p></div>
+          <button class="btn"><span class="ic">&#xE8B7;</span>Open backups</button>
+          <button class="btn"><span class="ic">&#xE8A7;</span>Browse the data</button></div>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Version</div><div class="d">Each MySQL series keeps its own data folder.</div></div>
+            <div class="c"><select class="select" aria-label="MySQL version"><option>mysql-8.4.7</option><option>mysql-5.7.44</option></select></div></div>
+          <div class="set"><div class="l"><div class="t">Data folder</div><div class="d data">D:/devstack/data/mysql-8.4</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE8B7;</span>Open</button></div></div>
+          <div class="set"><div class="l"><div class="t">Root password</div><div class="d">Used by phpMyAdmin and your apps. If the databases already have one (set in Laragon), enter it.</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE8C8;</span>Copy</button><button class="btn sm">Change…</button><button class="btn sm quiet">Enter existing…</button></div></div>
+          <div class="set"><div class="l"><div class="t">Create a database</div><div class="d">utf8mb4, ready for a new project</div></div>
+            <div class="c"><input class="field mono" style="width:180px" placeholder="database_name" aria-label="Database name"><button class="btn sm"><span class="ic">&#xE710;</span>Create</button></div></div>
+          <div class="set"><div class="l"><div class="t">my.ini additions</div><div class="d">Your own [mysqld] settings</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE70F;</span>Edit</button></div></div>
+        </div>
+        <h2>Backups</h2>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Automatic backups</div><div class="d">Every 8 hours while the database runs; the last 5 are kept. Last backup: today 09:41.</div></div>
+            <div class="c"><button class="btn sm quiet" data-go="settings">Change</button><button class="switch" role="switch" aria-checked="true" aria-label="Automatic backups"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Back up now</div><div class="d">Dumps every database into the backup folder</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE896;</span>Back up</button></div></div>
+        </div>
+        <h2>If the database won't start</h2>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Recover</div><div class="d">Moves the data folder aside (nothing is deleted) and starts with an empty one. Restore your databases from a backup afterwards.</div></div>
+            <div class="c"><button class="btn sm danger"><span class="ic" style="color:var(--err)">&#xE7BA;</span>Move the data folder aside…</button></div></div>
+        </div>
+      </section>
+
+      <!-- ============================== Install ============================== -->
+      <section class="page" data-page="install" hidden>
+        <div class="head"><div class="l"><h1>Install</h1><p class="lead">Versions install side by side. Installing never switches the active one.</p></div>
+          <button class="btn"><span class="ic">&#xE72C;</span>Check for new versions</button></div>
+        <div class="twocol">
+          <div class="navgroup" style="padding:0" id="tools-list">
+            <button class="nav" aria-current="page">PHP<span class="ct">4</span></button>
+            <button class="nav">Apache<span class="ct">1</span></button>
+            <button class="nav">Nginx<span class="ct">1</span></button>
+            <button class="nav">MySQL / MariaDB<span class="ct">2</span></button>
+            <button class="nav">Mailpit<span class="ct">1</span></button>
+            <button class="nav">PostgreSQL</button>
+            <button class="nav">MongoDB</button>
+            <button class="nav">Redis<span class="ct">1</span></button>
+            <button class="nav">Node.js<span class="ct">2</span></button>
+            <button class="nav">Python<span class="ct">1</span></button>
+            <button class="nav">Composer<span class="ct">1</span></button>
+            <button class="nav">phpMyAdmin<span class="ct">1</span></button>
+          </div>
+          <div>
+            <div class="sheet">
+              <div class="set"><div class="l"><div class="t data" style="font-size:13.5px">php-8.6.0-ts</div><div class="d">Installed · main version</div></div><div class="c"><span class="tag run">In use</span><button class="btn sm quiet" aria-label="Open the php-8.6.0-ts folder"><span class="ic">&#xE8B7;</span></button></div></div>
+              <div class="set"><div class="l"><div class="t data" style="font-size:13.5px">php-8.4.16-ts</div><div class="d">Installed</div></div><div class="c"><button class="btn sm">Make it the main version</button><button class="btn sm quiet" aria-label="Open the php-8.4.16-ts folder"><span class="ic">&#xE8B7;</span></button></div></div>
+              <div class="set"><div class="l"><div class="t data" style="font-size:13.5px">php-7.4.33-ts</div><div class="d">Installed · used by erp.test</div></div><div class="c"><span class="tag run">In use</span><button class="btn sm quiet" aria-label="Open the php-7.4.33-ts folder"><span class="ic">&#xE8B7;</span></button></div></div>
+              <div class="set"><div class="l"><div class="t data" style="font-size:13.5px">php-8.4.1-nts</div><div class="d">Laragon's copy, used in place</div></div><div class="c"><button class="btn sm">Make it the main version</button></div></div>
+            </div>
+            <h2>Available</h2>
+            <div class="sheet">
+              <div class="set"><div class="l"><div class="t">PHP 8.5</div><div class="d">Latest patch from windows.php.net, checksum verified</div></div><div class="c"><button class="btn sm"><span class="ic">&#xE896;</span>Install</button></div></div>
+              <div class="set"><div class="l"><div class="t">PHP 8.3</div><div class="d">Downloading and unpacking…</div></div><div class="c"><span class="muted small">Installing…</span></div></div>
+              <div class="set"><div class="l"><div class="t">PHP 7.1</div><div class="d">From the PHP archive. No longer gets security fixes.</div></div><div class="c"><button class="btn sm"><span class="ic">&#xE896;</span>Install</button></div></div>
+            </div>
+            <p class="faint small" style="margin:var(--s3) 0 0">Your own entries go in usr/packages.json. <button class="link small">Edit it</button></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================== Tools ============================== -->
+      <section class="page" data-page="tools" hidden>
+        <div class="head"><div class="l"><h1>Tools</h1><p class="lead">Web server, HTTPS, the command line and maintenance.</p></div></div>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Web server</div><div class="d">Serves the sites in www. Switching while running takes a few seconds.</div></div>
+            <div class="c"><div class="seg" role="group" aria-label="Web server"><button aria-pressed="true">Apache</button><button aria-pressed="false">Nginx</button><button aria-pressed="false">None</button></div></div></div>
+          <div class="set"><div class="l"><div class="t">HTTPS for all sites</div><div class="d">Each site gets a certificate from the local CA</div></div>
+            <div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="HTTPS for all sites"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Local CA</div><div class="d">Trusted by Windows, so browsers open https://name.test without a warning.</div></div>
+            <div class="c"><span class="tag run">Trusted</span><button class="btn sm quiet">Remove trust</button></div></div>
+          <div class="set"><div class="l"><div class="t">Other devices on your network</div><div class="d">Off: only this computer can open your sites.</div></div>
+            <div class="c"><button class="switch" role="switch" aria-checked="false" aria-label="Other devices on your network" id="lan"></button></div></div>
+        </div>
+        <h2>Command line</h2>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">PATH</div><div class="d">php, composer, node, python and mysql work in any terminal. Currently on your PATH.</div></div>
+            <div class="c"><button class="btn sm">Remove from PATH</button></div></div>
+          <div class="set"><div class="l"><div class="t">Terminal</div><div class="d">Opens in www with every tool on PATH</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE756;</span>Open</button></div></div>
+        </div>
+        <h2>Maintenance</h2>
+        <div class="sheet">
+          <div class="set"><div class="l"><div class="t">Check the setup</div><div class="d">Ports, runtimes, certificates and tokens. Last run today 09:40: no problems.</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE9D9;</span>Run checks</button></div></div>
+          <div class="set"><div class="l"><div class="t">CA bundle</div><div class="d">cacert.pem, used by PHP, curl and Composer. Updated 3 days ago.</div></div>
+            <div class="c"><button class="btn sm"><span class="ic">&#xE72C;</span>Update</button></div></div>
+          <div class="set"><div class="l"><div class="t">Config folders</div><div class="d">Generated configs are rebuilt on every start; your own additions go in usr.</div></div>
+            <div class="c"><button class="btn sm quiet">Generated</button><button class="btn sm quiet">Apache additions</button><button class="btn sm quiet">Nginx additions</button></div></div>
+        </div>
+      </section>
+
+      <!-- ============================== Logs ============================== -->
+      <section class="page" data-page="logs" hidden>
+        <div class="head"><div class="l"><h1>Logs</h1><p class="lead">What devstack did this session. Each service also writes its own log file.</p></div>
+          <button class="btn quiet"><span class="ic">&#xE8C8;</span>Copy</button><button class="btn quiet">Clear</button>
+          <button class="btn"><span class="ic">&#xE8B7;</span>Logs folder</button></div>
+        <div class="row" style="margin-bottom:var(--s3)">
+          <div class="seg" role="group" aria-label="Show"><button aria-pressed="true">Everything</button><button aria-pressed="false">Problems only</button></div>
+          <select class="select" aria-label="Source"><option>devstack activity</option><option>apache_error.log</option><option>php_errors.log</option><option>mysql.log</option><option>nginx_error.log</option></select>
+          <input class="field" style="width:220px" placeholder="Find in log" aria-label="Find in log">
+        </div>
+        <div class="sheet"><div class="log" id="fulllog"></div></div>
+      </section>
+
+      <!-- ============================== Settings ============================== -->
+      <section class="page" data-page="settings" hidden>
+        <div class="head"><div class="l"><h1>Settings</h1><p class="lead">Saved in settings.json next to devstack.exe.</p></div></div>
+        <div class="tabs" role="tablist" id="settabs">
+          <button role="tab" aria-selected="false" data-tab="general">General</button>
+          <button role="tab" aria-selected="true" data-tab="phpset">PHP</button>
+          <button role="tab" aria-selected="false" data-tab="ports">Ports</button>
+          <button role="tab" aria-selected="false" data-tab="backup">Backups and sharing</button>
+          <button role="tab" aria-selected="false" data-tab="laragon">Laragon</button>
+        </div>
+        <div data-tabpane="general" hidden class="sheet">
+          <div class="set"><div class="l"><div class="t">Host name</div><div class="d">{name} is the folder name. A folder called shop opens at shop.test</div></div><div class="c"><input class="field mono" style="width:220px" value="{name}.test" aria-label="Host name"></div></div>
+          <div class="set"><div class="l"><div class="t">Projects folder</div><div class="d data">D:/devstack/www</div></div><div class="c"><button class="btn sm"><span class="ic">&#xE8B7;</span>Choose…</button></div></div>
+          <div class="set"><div class="l"><div class="t">Editor</div><div class="d">Opens config files; empty means Notepad</div></div><div class="c"><input class="field mono" style="width:220px" value="code" aria-label="Editor"></div></div>
+          <div class="set"><div class="l"><div class="t">Terminal</div><div class="d">Used by the Terminal button</div></div><div class="c"><div class="seg" role="group" aria-label="Terminal"><button aria-pressed="false">cmd</button><button aria-pressed="true">PowerShell</button><button aria-pressed="false">pwsh</button><button aria-pressed="false">Windows Terminal</button></div></div></div>
+          <div class="set"><div class="l"><div class="t">Start everything when devstack opens</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Start everything when devstack opens"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Run when Windows starts</div><div class="d">Starts hidden in the tray</div></div><div class="c"><button class="switch" role="switch" aria-checked="false" aria-label="Run when Windows starts"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Keep running in the tray</div><div class="d">Closing the window hides it instead of quitting</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Keep running in the tray"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Stop services on exit</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Stop services on exit"></button></div></div>
+        </div>
+        <div data-tabpane="phpset" class="sheet">
+          <div class="set"><div class="l"><div class="t">Memory limit</div><div class="d data">memory_limit</div></div><div class="c"><span class="unit"><input class="field" value="512" aria-label="Memory limit"><select class="select" aria-label="Unit"><option>MB</option><option>GB</option></select></span></div></div>
+          <div class="set"><div class="l"><div class="t">Largest upload</div><div class="d data">upload_max_filesize</div></div><div class="c"><span class="unit"><input class="field" value="64" aria-label="Largest upload"><select class="select" aria-label="Unit"><option>MB</option><option>GB</option></select></span></div></div>
+          <div class="set"><div class="l"><div class="t">Largest form post</div><div class="d"><span class="data">post_max_size</span><div class="msg bad" id="postmsg">Has to be at least as large as the largest upload (64 MB).</div></div></div><div class="c"><span class="unit"><input class="field bad" value="32" aria-label="Largest form post" id="post"><select class="select" aria-label="Unit"><option>MB</option><option>GB</option></select></span></div></div>
+          <div class="set"><div class="l"><div class="t">Time limit</div><div class="d"><span class="data">max_execution_time</span> · 0 means no limit</div></div><div class="c"><span class="unit"><input class="field" value="300" aria-label="Time limit"></span><span class="muted">seconds</span></div></div>
+          <div class="set"><div class="l"><div class="t">Timezone</div><div class="d data">date.timezone</div></div><div class="c"><input class="field" style="width:200px" value="Asia/Karachi" aria-label="Timezone"></div></div>
+          <div class="set"><div class="l"><div class="t">Build for new installs</div><div class="d">Thread-safe works inside Apache; the other runs as php-cgi</div></div><div class="c"><div class="seg" role="group" aria-label="Build"><button aria-pressed="true">Thread-safe</button><button aria-pressed="false">Non-thread-safe</button></div></div></div>
+          <div class="set"><div class="l"><div class="t">php-cgi processes for the main PHP</div><div class="d">Used with Nginx; each handles one request at a time. 4 to 64.</div></div><div class="c"><input class="field" style="width:70px;text-align:right" value="10" aria-label="php-cgi processes for the main PHP"></div></div>
+          <div class="set"><div class="l"><div class="t">php-cgi processes for a site's own PHP</div><div class="d">For each extra version a site uses. 1 to 32.</div></div><div class="c"><input class="field" style="width:70px;text-align:right" value="4" aria-label="php-cgi processes for a site's own PHP"></div></div>
+          <div class="set"><div class="l"><div class="t">Add new patch releases</div><div class="d">Checked once a day</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Add new patch releases"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Switch to them too</div><div class="d">Otherwise the new patch waits in the version list</div></div><div class="c"><button class="switch" role="switch" aria-checked="false" aria-label="Switch to new patch releases"></button></div></div>
+        </div>
+        <div data-tabpane="ports" hidden class="sheet">
+          <div class="set"><div class="l"><div class="t">HTTP</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="80" aria-label="HTTP port"></div></div>
+          <div class="set"><div class="l"><div class="t">HTTPS</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="443" aria-label="HTTPS port"></div></div>
+          <div class="set"><div class="l"><div class="t">MySQL</div><div class="d"><div class="msg warn">3306 is in use right now by mysqld.exe (Laragon).</div></div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="3306" aria-label="MySQL port"></div></div>
+          <div class="set"><div class="l"><div class="t">PostgreSQL</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="5432" aria-label="PostgreSQL port"></div></div>
+          <div class="set"><div class="l"><div class="t">Redis</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="6379" aria-label="Redis port"></div></div>
+          <div class="set"><div class="l"><div class="t">Mailpit</div><div class="d">Mail in, and the inbox page</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="1025" aria-label="Mailpit SMTP port"><input class="field" style="width:80px;text-align:right" value="8025" aria-label="Mailpit inbox port"></div></div>
+          <div class="set"><div class="l"><div class="t">php-cgi pool</div><div class="d">First port of the main pool, and the one to fall back to when it is taken</div></div><div class="c"><input class="field" style="width:80px;text-align:right" value="10987" aria-label="php-cgi first port"><input class="field" style="width:80px;text-align:right" value="20987" aria-label="php-cgi fallback port"></div></div>
+        </div>
+        <div data-tabpane="backup" hidden class="sheet">
+          <div class="set"><div class="l"><div class="t">Back up databases automatically</div><div class="d">Only databases that are running</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Back up databases automatically"></button></div></div>
+          <div class="set"><div class="l"><div class="t">How often</div></div><div class="c"><span class="muted">every</span><input class="field" style="width:64px;text-align:right" value="8" aria-label="Hours between backups"><span class="muted">hours</span></div></div>
+          <div class="set"><div class="l"><div class="t">How many to keep</div></div><div class="c"><input class="field" style="width:64px;text-align:right" value="5" aria-label="Backups to keep"><span class="muted">backups</span></div></div>
+          <div class="set"><div class="l"><div class="t">New project creates a database</div><div class="d">Named after the project, when MySQL is running</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="New project creates a database"></button></div></div>
+          <div class="set"><div class="l"><div class="t">ngrok authtoken</div><div class="d">For Share; free at dashboard.ngrok.com</div></div><div class="c"><input class="field mono" type="password" style="width:240px" value="xxxxxxxxxxxxxxxx" aria-label="ngrok authtoken"><button class="btn sm quiet">Show</button></div></div>
+        </div>
+        <div data-tabpane="laragon" hidden class="sheet">
+          <div class="set"><div class="l"><div class="t">Laragon folder</div><div class="d data">D:/laragon</div></div><div class="c"><button class="btn sm"><span class="ic">&#xE8B7;</span>Choose…</button></div></div>
+          <div class="set"><div class="l"><div class="t">Use its projects</div><div class="d">Projects folder: D:/laragon/www</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Use its projects"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Use its installed versions</div><div class="d">Laragon's PHP, MySQL/MariaDB, Node.js and Python appear next to devstack's, used in place.</div></div><div class="c"><button class="switch" role="switch" aria-checked="true" aria-label="Use its installed versions"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Use its databases</div><div class="d">Each MySQL/MariaDB version opens Laragon's data folder for that version.</div></div><div class="c"><button class="switch" role="switch" aria-checked="false" aria-label="Use its databases"></button></div></div>
+          <div class="set"><div class="l"><div class="t">Let other versions upgrade its databases</div><div class="d">Off: only Laragon's own builds open Laragon's databases. A newer build upgrades the files, and Laragon may then refuse to open them.</div></div><div class="c"><button class="switch" role="switch" aria-checked="false" aria-label="Let other versions upgrade its databases"></button></div></div>
+          <div class="note"><span class="light warn"></span>Don't run Laragon and devstack at the same time: they share ports and database folders.</div>
+        </div>
+        <div class="stick" id="savebar">
+          <span class="muted">1 change not saved yet. Saving reloads the web server.</span><span class="sp"></span>
+          <button class="btn quiet">Discard</button><button class="btn primary" id="savebtn" disabled><span class="ic">&#xE73E;</span>Save changes</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+</div>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+// ------------------------------------------------------------------ sample data
+function fresh(scn){
+  const S = {
+    scn,
+    services: [
+      {id:"mysql", name:"MySQL", versions:["mysql-8.4.7","mysql-5.7.44"], addr:"127.0.0.1:3306", up:true, auto:true, since:"2 h 14 min"},
+      {id:"redis", name:"Redis", versions:["redis-7.4.6"], addr:"127.0.0.1:6379", up:false, auto:false},
+      {id:"mailpit", name:"Mailpit", versions:["mailpit-1.27.11"], addr:"1025 · inbox 8025", up:true, auto:true, since:"2 h 14 min"},
+      {id:"apache", name:"Apache", sub:"Web server", versions:["apache-2.4.65"], addr:"80 · 443", up:true, auto:true, since:"2 h 13 min"},
+      {id:"nginx", name:"Nginx", sub:"Not the web server", versions:["nginx-1.29.3"], addr:"80 · 443", up:false, auto:false, idle:true},
+    ],
+    missing: ["PostgreSQL","MongoDB","Memcached"],
+    log: [
+      ["09:41:02","Starting MySQL 8.4.7"],
+      ["09:41:05","MySQL is running on 3306"],
+      ["09:41:05","Mailpit is running on 1025, 8025"],
+      ["09:41:06","PHP 7.4.33: started 4 php-cgi processes for erp.test on ports 10997–11000"],
+      ["09:41:07","Apache is running on 80, 443 with PHP 8.6.0"],
+      ["09:41:07","Sites: erp.test (PHP 7.4.33), finance-shariah.test, pos.test, shop.test"],
+    ],
+  };
+  if (scn === "stopped") { S.services.forEach(s => s.up = false); S.log = [["11:02:40","Apache stopped"],["11:02:41","Mailpit stopped"],["11:02:44","MySQL stopped"]]; }
+  if (scn === "problem") {
+    const m = S.services[0]; m.up = false; m.error = "Port 3306 is in use by mysqld.exe (Laragon)";
+    S.log.splice(0, 2, ["09:41:02","Starting MySQL 8.4.7"], ["09:41:02","ERROR: MySQL: port 3306 is already in use by mysqld.exe (Laragon). Stop that program or change the port in Settings.", "e"]);
+  }
+  if (scn === "first") { S.services = []; S.missing = []; S.log = []; }
+  return S;
+}
+let S = fresh("running");
+const web = () => S.services.find(s => s.id === "apache") || {up:false};
+const SITES = [
+  {name:"erp", folder:"www/erp", php:"php-7.4.33-ts", own:true, stack:"PHP", env:[], web:"Automatic (the project folder)"},
+  {name:"finance-shariah", folder:"www/finance-shariah/public", php:null, stack:"PHP · Node", env:[], web:"Automatic (public)"},
+  {name:"pos", folder:"www/pos/public", php:null, stack:"PHP · Node", env:[["APP_ENV","maktaba"]], web:"Automatic (public)", shared:"https://c41f-203-0-113-9.ngrok-free.app"},
+  {name:"shop", folder:"www/shop/public", php:null, stack:"PHP · Node", env:[], web:"Automatic (public)", project:true},
+];
+let sel = "erp";
+
+// ------------------------------------------------------------------ control strip
+function strip(){
+  const up = S.services.filter(s => s.up), err = S.services.filter(s => s.error);
+  const wanted = S.services.filter(s => s.auto);
+  let say, more = "", bad = false;
+  if (!S.services.length) { say = "Nothing installed yet"; }
+  else if (err.length) { say = `${err[0].name} couldn't start`; more = err[0].error; bad = true; }
+  else if (!up.length) { say = "Everything is stopped"; }
+  else { say = `${up.length} running`; more = up.map(s => s.name).join(", ") + (web().up ? " · PHP 8.6.0 and 7.4.33" : ""); }
+  const allUp = wanted.length && wanted.every(s => s.up);
+  $("#strip").innerHTML = `
+    ${S.services.length ? `<div class="lights" role="group" aria-label="Services">${S.services.map(s =>
+      `<button class="${s.error ? "err" : s.up ? "on" : ""}" title="${esc(s.name)}: ${s.error ? "couldn't start" : s.up ? "running" : "stopped"}" aria-label="${esc(s.name)}: ${s.error ? "couldn't start" : s.up ? "running" : "stopped"}" data-go="overview"></button>`).join("")}</div>` : ""}
+    <span class="say">${esc(say)}</span><span class="more${bad ? " bad" : ""}">${esc(more)}</span><span class="sp"></span>
+    ${S.services.length ? `
+      <button class="btn quiet" title="Regenerate configs and restart only what changed"><span class="ic">&#xE72C;</span>Reload</button>
+      ${up.length ? `<button class="btn" id="stopall"><span class="ic">&#xE71A;</span>Stop all</button>` : ""}
+      ${allUp ? "" : `<button class="btn primary" id="startall"><span class="ic">&#xE768;</span>${up.length ? "Start the rest" : "Start all"}</button>`}` : ""}`;
+  const a = $("#startall"), o = $("#stopall");
+  if (a) a.onclick = () => { S.services.forEach(s => { if (s.auto) { s.up = true; s.error = null; s.since = "just now"; } }); S.log.push(["11:05:12","Started everything that is set to start"]); draw(); };
+  if (o) o.onclick = () => { S.services.forEach(s => s.up = false); S.log.push(["11:04:58","Everything stopped"]); draw(); };
+}
+
+// ------------------------------------------------------------------ overview
+function overview(){
+  const el = $("#pg-overview");
+  if (!S.services.length) {
+    el.innerHTML = `<div class="head"><div class="l"><h1>Overview</h1></div></div>
+      <div class="sheet empty"><div class="t">Nothing is installed yet</div>
+      <p>devstack downloads the programs you pick into its own folder. The usual set for PHP work is PHP 8.4, Apache, MySQL 8.4, Mailpit, Composer and phpMyAdmin (about 420 MB).</p>
+      <div class="row" style="justify-content:center"><button class="btn primary"><span class="ic">&#xE896;</span>Install the usual set</button><button class="btn" data-go="install">Choose myself</button><button class="btn quiet" data-go="settings">I already have Laragon</button></div></div>`;
+    return;
+  }
+  const err = S.services.find(s => s.error);
+  const rows = S.services.map(s => {
+    const cls = s.error ? "err" : s.up ? "on" : "";
+    const status = s.error ? `<span class="st err">Couldn't start</span>` : s.up ? `<span class="st on">Running</span> <span class="faint small">· ${esc(s.since || "")}</span>` : `<span class="st off">Stopped</span>`;
+    const ver = s.versions.length > 1 ? `<select class="select data" aria-label="${esc(s.name)} version">${s.versions.map(v => `<option>${esc(v)}</option>`).join("")}</select>` : `<span class="data muted">${esc(s.versions[0])}</span>`;
+    let out = `<tr class="${s.error ? "bad" : ""}"><td><div class="nm"><span class="light ${cls}"></span><div>${esc(s.name)}${s.sub ? `<small>${esc(s.sub)}</small>` : ""}</div></div></td>
+      <td>${ver}</td><td><span class="data muted">${esc(s.addr)}</span></td><td>${status}</td>
+      <td>${s.idle ? `<span class="faint small">n/a</span>` : `<button class="switch" role="switch" aria-checked="${s.auto}" aria-label="Start ${esc(s.name)} with Start all" data-auto="${s.id}"></button>`}</td>
+      <td>${s.idle ? `<button class="btn sm quiet" data-go="tools">Switch to it</button>` : `<button class="btn sm" data-toggle="${s.id}"><span class="ic">${s.up ? "&#xE71A;" : "&#xE768;"}</span>${s.up ? "Stop" : "Start"}</button>`}</td></tr>`;
+    if (s.id === "apache") out += `
+      <tr class="sub"><td><div class="nm"><span class="light ${s.up ? "on" : ""}"></span><div>PHP 8.6.0<small>Main, inside Apache</small></div></div></td>
+        <td><span class="data muted">php-8.6.0-ts</span></td><td><span class="faint small">with Apache</span></td><td>${s.up ? `<span class="st on">Running</span>` : `<span class="st off">Stopped</span>`}</td><td><span class="faint small">With Apache</span></td><td><button class="btn sm quiet" data-go="php">Change</button></td></tr>
+      <tr class="sub"><td><div class="nm"><span class="light ${s.up ? "on" : ""}"></span><div>PHP 7.4.33<small>Own pool for erp.test</small></div></div></td>
+        <td><span class="data muted">php-7.4.33-ts</span></td><td><span class="data muted">10997–11000</span></td><td>${s.up ? `<span class="st on">Running</span>` : `<span class="st off">Stopped</span>`}</td><td><span class="faint small">With Apache</span></td><td><button class="btn sm quiet"${s.up ? "" : " disabled"}><span class="ic">&#xE72C;</span>Restart</button></td></tr>`;
+    return out;
+  }).join("");
+  el.innerHTML = `
+    <div class="head"><div class="l"><h1>Overview</h1></div>
+      <label class="muted" for="proj">Versions from</label>
+      <select class="select" id="proj" style="width:200px"><option>Default versions</option><option>shop (PHP 8.3.29, MySQL 5.7.44)</option></select></div>
+    ${err ? `<div class="problem" role="alert"><span class="ic">&#xE7BA;</span><div style="flex:1"><div class="t">MySQL couldn't start: port 3306 is in use by mysqld.exe (Laragon)</div>
+      <div class="muted small">Quit Laragon, or give devstack's MySQL another port. Everything else started.</div></div>
+      <button class="btn sm" data-go="settings">Change the port</button><button class="btn sm" data-toggle="mysql">Try again</button></div>` : ""}
+    <div class="sheet"><table class="svc"><thead><tr><th style="width:22%">Service</th><th style="width:20%">Version</th><th style="width:16%">Port</th><th style="width:19%">Status</th><th style="width:11%">In Start all</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      ${S.missing.length ? `<div class="note">Not installed: ${S.missing.join(", ")}.<button class="link small" data-go="install">Install…</button></div>` : ""}</div>
+    <h2 class="row">Activity<span class="sp"></span><button class="link small" data-go="logs" style="font-weight:400">All logs</button></h2>
+    <div class="sheet"><div class="log">${S.log.length ? S.log.slice(-6).map(l => `<span class="tm">${l[0]}</span>  <span class="${l[2] || ""}">${esc(l[1])}</span>`).join("\n") : `<span class="faint">Starts, stops and installs show up here.</span>`}</div></div>`;
+}
+
+// ------------------------------------------------------------------ sites
+function runsOn(s){ return s.php ? `PHP ${s.php.match(/[\d.]+/)[0]} · own pool` : "PHP 8.6.0 · main"; }
+function sites(){
+  const f = ($("#sitefilter").value || "").toLowerCase();
+  const list = SITES.filter(s => s.name.includes(f));
+  $("#sitelist").innerHTML = list.length ? list.map(s => `
+    <button class="siterow" role="option" aria-selected="${s.name === sel}" data-site="${s.name}">
+      <span class="light ${web().up ? "on" : ""}" title="${web().up ? "Being served" : "The web server is stopped"}"></span>
+      <div style="min-width:0"><div class="h">${s.name}.test</div><div class="m">${runsOn(s)}${s.env.length ? " · " + s.env.length + " environment value" : ""}</div></div>
+      <span class="r">${s.project ? `<span class="tag">Has versions</span>` : ""}${s.shared ? `<span class="tag run">Shared</span>` : ""}</span>
+    </button>`).join("") : `<div class="empty" style="padding:32px 16px"><div class="t" style="font-size:14px">No site matches “${esc(f)}”</div><p class="small">Folder names in www are searched.</p></div>`;
+  const s = SITES.find(x => x.name === sel) || SITES[0];
+  $("#sitedetail").innerHTML = `
+    <div class="row"><h3>${s.name}.test</h3><span class="tag">${s.stack}</span><span class="tag">HTTPS</span><span class="sp"></span><span class="data faint">${s.folder}</span></div>
+    <div class="row" style="margin-top:var(--s3)">
+      <button class="btn sm primary"><span class="ic">&#xE8A7;</span>Open</button>
+      <button class="btn sm"><span class="ic">&#xE8B7;</span>Folder</button>
+      <button class="btn sm"><span class="ic">&#xE756;</span>Terminal</button>
+      <button class="btn sm">${s.shared ? `<span class="ic">&#xE71A;</span>Stop sharing` : `<span class="ic">&#xE72D;</span>Share`}</button></div>
+    ${s.shared ? `<div class="msg ok" style="margin-top:8px">Shared at <button class="link small">${s.shared}</button> <button class="btn sm quiet" style="height:22px"><span class="ic">&#xE8C8;</span>Copy</button></div>` : ""}
+
+    <div class="grp"><div class="gt">Web folder</div><div class="gd">The folder the site is served from: the one that holds index.php</div>
+      <div class="row"><select class="select" style="width:280px" aria-label="Web folder"><option>${s.web}</option><option>The project folder</option></select><button class="btn sm"><span class="ic">&#xE8B7;</span>Choose…</button></div></div>
+
+    <div class="grp"><div class="gt">PHP for this site</div><div class="gd">A site with its own PHP runs next to the others in its own php-cgi pool. Switching the main version leaves it alone.</div>
+      <select class="select" style="width:280px" aria-label="PHP for this site" id="sitephp">
+        <option value=""${s.php ? "" : " selected"}>Follow the main PHP (php-8.6.0-ts)</option>
+        ${["php-8.4.16-ts","php-8.3.29-ts","php-7.4.33-ts"].map(v => `<option${s.php === v ? " selected" : ""}>${v}</option>`).join("")}</select>
+      ${s.php ? `<div class="msg ok">4 php-cgi processes on ports <span class="data">10997–11000</span>, with PHP 7.4.33's own php.ini and extensions. <button class="link small" data-go="php">See the PHP page</button></div>` : ""}</div>
+
+    <div class="grp"><div class="row"><div class="gt">Environment</div><span class="sp"></span><button class="link small" id="what">What is this?</button></div>
+      <div class="gd">Named values this site's code can read. Most sites don't need any.</div>
+      <div class="explain" id="explain" hidden><b>What it does.</b> Gives this site a few named values, like little notes, that its code can read. Only this site gets them.<br>
+        <b>Why it's here.</b> A Laravel project can have two settings files, .env and for example .env.maktaba. The note APP_ENV tells Laravel which one to read.<br>
+        <b>How it works.</b> devstack hands the values to PHP with every request. Saving reloads the web server.</div>
+      ${s.env.map(e => `<div class="envrow"><input class="field mono" style="width:170px" value="${e[0]}" aria-label="Name"><span class="faint data">=</span><input class="field mono" style="width:200px" value="${e[1]}" aria-label="Value"><button class="btn sm quiet" aria-label="Remove ${e[0]}"><span class="ic">&#xE711;</span></button></div>
+        <div class="msg ok">Laravel will read .env.maktaba instead of .env.</div>`).join("") || `<div class="faint small">None.</div>`}
+      <button class="btn sm" style="margin-top:10px"><span class="ic">&#xE710;</span>Add a value</button></div>
+
+    <div class="grp"><div class="gt">Other versions for this project</div><div class="gd">Used when you switch to this project on the Overview page (“Versions from”). Tools left on Default use the default version.</div>
+      ${[["MySQL", s.project ? "mysql-5.7.44" : "Default (mysql-8.4.7)"],["Node.js","Default (node-v24.11.1)"],["Python","Default (python-3.13.9)"]].map(t => `<div class="row" style="margin-top:6px"><span style="width:90px">${t[0]}</span><select class="select" style="width:240px" aria-label="${t[0]} version"><option>${t[1]}</option></select></div>`).join("")}</div>
+
+    <div class="savebar" id="sitesave" hidden><span class="muted">Not saved yet. Saving reloads Apache.</span><span class="sp"></span><button class="btn sm quiet" id="sitecancel">Discard</button><button class="btn sm primary"><span class="ic">&#xE73E;</span>Save</button></div>`;
+  $("#what").onclick = e => { const x = $("#explain"); x.hidden = !x.hidden; e.target.textContent = x.hidden ? "What is this?" : "Hide the explanation"; };
+  $$("#sitedetail select, #sitedetail input").forEach(i => i.addEventListener("input", () => $("#sitesave").hidden = false));
+  $("#sitecancel").onclick = sites;
+}
+
+// ------------------------------------------------------------------ static bits
+const EXT = ["bz2","curl","exif","fileinfo","ftp","gd","gettext","gmp","intl","ldap","mbstring","mysqli","odbc","opcache","openssl","pdo_mysql","pdo_odbc","pdo_pgsql","pdo_sqlite","pgsql","shmop","soap","sockets","sodium","sqlite3","tidy","xsl","zip"];
+const EXT_ON = ["curl","exif","fileinfo","gd","gettext","intl","mbstring","mysqli","opcache","openssl","pdo_mysql","pdo_sqlite","sodium","sqlite3","xsl","zip"];
+function exts(){
+  const f = ($("#extfilter").value || "").toLowerCase();
+  const on = EXT.filter(e => EXT_ON.includes(e) && e.includes(f)), off = EXT.filter(e => !EXT_ON.includes(e) && e.includes(f));
+  $("#exts").innerHTML = [...on, ...off].map(e => `<button class="chip" aria-pressed="${EXT_ON.includes(e)}" data-ext="${e}">${e}</button>`).join("") || `<span class="faint">No extension matches.</span>`;
+}
+function fulllog(){
+  $("#fulllog").innerHTML = S.log.length ? S.log.map(l => `<span class="tm">${l[0]}</span>  <span class="${l[2] || ""}">${esc(l[1])}</span>`).join("\n") : `<span class="faint">Nothing yet. Starting, stopping and installing things writes here.</span>`;
+}
+
+// ------------------------------------------------------------------ wiring
+let page = "overview";
+function go(p){
+  page = p;
+  $$(".page").forEach(s => s.hidden = s.dataset.page !== p);
+  const navp = p === "new" ? "sites" : p;
+  $$(".side .nav").forEach(n => n.dataset.go === navp ? n.setAttribute("aria-current","page") : n.removeAttribute("aria-current"));
+}
+function draw(){ strip(); overview(); sites(); exts(); fulllog(); }
+document.addEventListener("click", e => {
+  const t = e.target.closest("button,[data-go]"); if (!t || !t.parentElement) return; // gone: its own handler redrew the page
+  if (t.dataset.scn) { S = fresh(t.dataset.scn); $$(".demo [data-scn]").forEach(b => b.setAttribute("aria-pressed", b === t)); draw(); go("overview"); return; }
+  if (t.dataset.toggle) { const s = S.services.find(x => x.id === t.dataset.toggle); s.up = !s.up; s.error = null; s.since = "just now"; S.log.push(["11:06:30", `${s.name} ${s.up ? "started" : "stopped"}`]); draw(); return; }
+  if (t.dataset.auto) { const s = S.services.find(x => x.id === t.dataset.auto); s.auto = !s.auto; draw(); return; }
+  if (t.dataset.site) { sel = t.dataset.site; sites(); return; }
+  if (t.dataset.ext) { const i = EXT_ON.indexOf(t.dataset.ext); i < 0 ? EXT_ON.push(t.dataset.ext) : EXT_ON.splice(i, 1); exts(); return; }
+  if (t.dataset.tab) { $$("#settabs [role=tab]").forEach(b => b.setAttribute("aria-selected", b === t)); $$("[data-tabpane]").forEach(p => p.hidden = p.dataset.tabpane !== t.dataset.tab); return; }
+  if (t.classList.contains("switch") && !t.dataset.auto) { t.setAttribute("aria-checked", t.getAttribute("aria-checked") !== "true");
+    if (t.id === "lan") { const on = t.getAttribute("aria-checked") === "true"; const d = t.closest(".set").querySelector(".d"); d.textContent = on ? "On: anyone on your network can browse everything in www at http://192.168.1.24" : "Off: only this computer can open your sites."; d.style.color = on ? "var(--warn)" : ""; } return; }
+  if (t.parentElement.classList.contains("seg")) { $$("button", t.parentElement).forEach(b => b.setAttribute("aria-pressed", b === t)); return; }
+  if (t.parentElement.id === "tools-list") { $$("button", t.parentElement).forEach(b => b === t ? b.setAttribute("aria-current","page") : b.removeAttribute("aria-current")); return; }
+  if (t.dataset.go) go(t.dataset.go);
+});
+$("#sitefilter").addEventListener("input", sites);
+$("#extfilter").addEventListener("input", exts);
+$("#post").addEventListener("input", e => { const ok = (parseInt(e.target.value, 10) || 0) >= 64; e.target.classList.toggle("bad", !ok); $("#postmsg").hidden = ok; $("#savebtn").disabled = !ok; });
+function fit(){ const st = $(".stage").getBoundingClientRect(); $("#win").style.transform = `scale(${Math.min(1, (st.width - 24) / 1142, (st.height - 24) / 793)})`; }
+addEventListener("resize", fit);
+draw(); go("overview"); fit();
+</script>
+</body>
+</html>

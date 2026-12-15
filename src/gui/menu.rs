@@ -62,6 +62,40 @@ pub enum Action {
     KnownPw,
     /// Look for new versions of every tool and new Laravel majors.
     Discover,
+    // Added with the 2026-12 window (never in the tray):
+    /// Save everything the Sites page edits for one site.
+    SaveSite(SiteEdit),
+    /// Restart one service.
+    Restart(String),
+    /// Restart one extra PHP pool (its version folder).
+    RestartPool(String),
+    /// Take the local CA out of Windows' trusted roots.
+    UntrustCa,
+    /// Install the installer's Recommended set (first run).
+    InstallUsualSet,
+    /// Turn a PHP extension on or off for one PHP version (folder, extension, on).
+    ExtFor(String, String, bool),
+    /// A terminal in a project's folder.
+    TerminalIn(PathBuf),
+    /// Create a database with this name.
+    CreateDbNamed(String),
+    /// Automatic backups on or off.
+    SetBackups(bool),
+}
+
+/// What the Sites page saves for one site.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SiteEdit {
+    pub name: String,
+    /// None = automatic; "." = the project folder; else a folder inside the project.
+    pub docroot: Option<String>,
+    pub versions: BTreeMap<String, String>,
+    /// The site's own PHP version (None = the main PHP).
+    pub php: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// The site's own network port (None = none).
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 impl Action {
@@ -111,6 +145,13 @@ pub fn tool_label(tool: &str) -> String {
         "mongodb" => "MongoDB".into(),
         "nodejs" => "Node.js".into(),
         "phpmyadmin" => "phpMyAdmin".into(),
+        "heidisql" => "HeidiSQL".into(),
+        "dbeaver" => "DBeaver".into(),
+        "vscode" => "VS Code".into(),
+        "pocketbase" => "PocketBase".into(),
+        "ngrok" => "ngrok".into(),
+        "git" => "Git".into(),
+        "go" => "Go".into(),
         other => {
             let mut c = other.chars();
             c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
@@ -215,7 +256,7 @@ pub fn model(app: &App) -> Vec<Node> {
     let mut others: Vec<Node> = OTHER_VERSION_TOOLS
         .iter()
         .filter(|t| !app.versions(t).is_empty())
-        .map(|t| Node::Sub(t.to_string(), version_menu(app, t)))
+        .map(|t| Node::Sub(tool_label(t), version_menu(app, t)))
         .collect();
     if others.is_empty() {
         others.push(Node::Disabled("(nothing else installed)".into()));
