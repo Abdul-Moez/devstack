@@ -1,6 +1,6 @@
 [package]
 name = "devstack"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "A personal, portable Laragon-style local dev environment for Windows"
 default-run = "devstack"
@@ -41,6 +41,25 @@ eframe = "0.31"
 tray-icon = "0.20"
 raw-window-handle = "0.6"
 rfd = "0.15"
+# Only for `cargo run --example shots --features shots`: renders the window's pages to PNG
+# files without a visible window (reviewing the UI on a locked or headless machine).
+egui_kittest = { version = "0.31", features = ["wgpu"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+shots = ["dep:egui_kittest", "dep:image"]
+
+[[example]]
+name = "shots"
+required-features = ["shots"]
+
+[[example]]
+name = "settings_check"
+required-features = ["shots"]
+
+[[example]]
+name = "snapshot_timing"
+required-features = ["shots"]
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
@@ -61,6 +80,13 @@ winresource = "0.1"
 
 [dev-dependencies]
 flate2 = "1" # examples/make_icons.rs: PNG compression (already in the tree via zip)
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 opt-level = "s"

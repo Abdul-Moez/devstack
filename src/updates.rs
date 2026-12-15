@@ -43,7 +43,9 @@ pub fn php_updates(app: &App, log: Log, install: bool) -> Result<Vec<String>> {
             *e = v.key();
         }
     }
-    let active = app.active("php");
+    // The default, not the chosen project's PHP: auto-switch only ever moves the default along
+    // its own series, and never away from Laragon's copy.
+    let active = app.default_version("php").filter(|v| !v.external);
     let mut notes = vec![];
     let mut series_list: Vec<_> = best.iter().collect();
     series_list.sort();
@@ -61,9 +63,10 @@ pub fn php_updates(app: &App, log: Log, install: bool) -> Result<Vec<String>> {
                             source: json!({"type": "php", "series": series}) };
         let path = packages::install(app, &pkg, log)?;
         notes.push(format!("Added PHP {latest}"));
-        if app.settings.bool("php.auto_switch") && active.as_ref().map(|a| &a.series() == series).unwrap_or(false) {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            app.switch_version("php", &name, log)?;
+        if app.settings.bool("php.auto_switch") && active.as_ref().is_some_and(|a| &a.series() == series) {
+            if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                app.switch_version("php", &name, log)?;
+            }
         }
     }
     if let Some(newest) = data.as_object().and_then(|o| o.keys().max_by_key(|k| version_key(k))) {

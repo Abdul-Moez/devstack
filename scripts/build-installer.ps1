@@ -6,9 +6,9 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
 Write-Host "Building devstack $version" -ForegroundColor Cyan
 
-cargo test --release
+cargo test --release --locked
 if ($LASTEXITCODE -ne 0) { throw "tests failed" }
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $iscc = @(

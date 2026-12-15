@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>devstack mockup: a PHP version per site</title>
+<style>
+:root{
+  /* palette: src/gui/theme.rs */
+  --black:#000;--graphite:#0e0e10;--raised:#18181b;--hover:#202024;--pressed:#28282d;
+  --steel:#26262b;--steel-hi:#3c3c43;--bone:#ededed;--ash:#a1a1aa;--smoke:#82828c;
+  --signal:#ff8a3d;--signal-hi:#ffa063;--signal-down:#e6762c;--on-signal:#1a0c02;
+  --led-on:#4ade80;--led-warn:#facc15;--led-err:#f87171;--toggle-on:#d4d4d8;
+  --display:"Bahnschrift","Segoe UI",system-ui,sans-serif;
+  --ui:"Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+  --icons:"Segoe Fluent Icons","Segoe MDL2 Assets";
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:#30333a linear-gradient(160deg,#454a53,#24272c);font:14px/1.3 var(--ui);overflow:hidden;-webkit-font-smoothing:antialiased}
+
+/* ---------- the mockup's own bar (not part of devstack) ---------- */
+.bar{position:fixed;inset:0 0 auto 0;height:46px;display:flex;align-items:center;gap:16px;padding:0 18px;background:#f4f4f5;color:#27272a;font-size:13px;border-bottom:1px solid #d4d4d8;z-index:10;white-space:nowrap;overflow:hidden}
+.bar b{font-weight:600}
+.bar .hint{color:#52525b;overflow:hidden;text-overflow:ellipsis}
+.bar .sp{flex:1}
+.bar label{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
+.bar button{font:inherit;background:#fff;border:1px solid #c4c4cc;border-radius:6px;padding:4px 10px;cursor:pointer}
+.bar button:hover{background:#e4e4e7}
+
+.stage{position:fixed;inset:46px 0 0 0;display:flex;align-items:center;justify-content:center}
+.window{position:relative;width:1142px;height:792px;flex:none;border:1px solid #4a4a4a;box-shadow:0 24px 70px rgba(0,0,0,.55);transform-origin:center center;background:#000;overflow:hidden}
+.titlebar{height:31px;background:#202020;display:flex;align-items:center;color:#fff;font-size:12px;user-select:none}
+.titlebar img{width:16px;height:16px;margin:0 8px 0 9px}
+.titlebar .t{flex:1}
+.titlebar .wc{width:46px;height:31px;display:flex;align-items:center;justify-content:center;font:10px var(--icons)}
+.titlebar .wc:hover{background:rgba(255,255,255,.1)}
+.titlebar .wc.x:hover{background:#e81123}
+
+/* ---------- shell ---------- */
+.app{display:flex;height:760px;color:var(--bone);user-select:none;cursor:default}
+.side{width:226px;flex:none;background:var(--graphite);padding:20px 14px 16px;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:8px;padding-left:4px}
+.brand img{width:36px;height:36px}
+.brand .n{font:21px/1 var(--display);color:var(--bone)}
+.brand .v{font-size:11.5px;color:var(--smoke);margin-top:3px}
+.navs{margin-top:22px}
+.nav{height:38px;border-radius:9px;display:flex;align-items:center;padding-left:12px;color:var(--ash);font:15px var(--display);cursor:pointer;margin-bottom:2px}
+.nav .ic{width:28px;font:15px var(--icons)}
+.nav:hover{background:#141417;color:var(--bone)}
+.nav.sel{background:var(--raised);color:var(--bone)}
+.nav.sel .ic{color:var(--signal)}
+.navsep{height:1px;background:var(--steel);margin:10px 12px 11px}
+.sidefoot{margin-top:auto;display:flex;flex-direction:column;gap:6px}
+.sidefoot .run{display:flex;align-items:center;gap:6px;color:var(--ash);padding-left:2px}
+.sidefoot .fold{font-size:12px;color:var(--smoke);padding-left:8px}
+
+.main{flex:1;min-width:0;background:#000;padding:28px 34px 22px;display:flex}
+.scroll{flex:1;overflow-y:auto;padding:0 18px 8px 0}
+.scroll::-webkit-scrollbar{width:6px}
+.scroll::-webkit-scrollbar-thumb{background:var(--steel-hi);border-radius:3px}
+.scroll::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- text ---------- */
+.strong{font-weight:600}
+.muted{color:var(--ash)}
+.faint{color:var(--smoke)}
+.mono{font-family:var(--mono)}
+.small{font-size:12.5px}
+.err{color:var(--led-err);font-size:12.5px}
+.warn{color:var(--led-warn)}
+.ok{color:var(--led-on)}
+
+/* ---------- page parts ---------- */
+.ph{display:flex;align-items:flex-start;gap:16px;margin-bottom:18px}
+.ph .l{flex:1;min-width:0}
+.ph h1{margin:0;font:400 26px/1.2 var(--display);color:var(--bone)}
+.ph .sub{color:var(--ash);margin-top:0}
+.row-r{display:flex;flex-direction:row-reverse;align-items:center;gap:8px;flex:none}
+.sec{margin:22px 0 6px;font:17px var(--display);color:var(--bone)}
+.panel{background:var(--graphite);border:1px solid var(--steel);border-radius:12px;padding:8px 18px}
+.hl{height:1px;background:var(--steel)}
+.srow{display:flex;align-items:center;gap:16px;padding:10px 0;min-height:50px}
+.srow .sl{flex:1;min-width:0}
+.srow .st{font-weight:600;color:var(--bone)}
+.srow .sd{font-size:12.5px;color:var(--ash);margin-top:1px}
+
+/* ---------- widgets ---------- */
+.btn{height:32px;border-radius:8px;padding:0 14px;display:inline-flex;align-items:center;gap:8px;font-size:14px;border:1px solid transparent;cursor:pointer;color:var(--bone);background:transparent;white-space:nowrap;flex:none}
+.btn .ic{font:14px var(--icons);color:var(--ash)}
+.btn.io{padding:0 8px;min-width:32px;justify-content:center}
+.btn.primary{background:var(--signal);color:var(--on-signal)}
+.btn.primary .ic{color:var(--on-signal)}
+.btn.primary:hover{background:var(--signal-hi)}
+.btn.primary:active{background:var(--signal-down)}
+.btn.secondary{background:var(--raised);border-color:var(--steel)}
+.btn.secondary:hover{background:var(--hover);border-color:var(--steel-hi)}
+.btn.secondary:active{background:var(--pressed)}
+.btn.ghost:hover{background:var(--raised)}
+.btn.ghost:active{background:var(--pressed)}
+.btn.dis,.btn.dis:hover{color:var(--smoke);cursor:default}
+.btn.dis .ic{color:var(--smoke)}
+.btn.primary.dis,.btn.primary.dis:hover{background:var(--raised);border-color:var(--steel)}
+.btn.secondary.dis,.btn.secondary.dis:hover{background:var(--raised);border-color:var(--steel)}
+.btn.ghost.dis:hover{background:transparent}
+
+.pill{display:inline-flex;align-items:center;height:21px;padding:0 8px;border-radius:99px;font-size:12px;white-space:nowrap;border:1px solid;flex:none}
+.p-smoke{color:var(--smoke);background:rgba(130,130,140,.10);border-color:rgba(130,130,140,.45)}
+.p-ash{color:var(--ash);background:rgba(161,161,170,.10);border-color:rgba(161,161,170,.45)}
+.p-on{color:var(--led-on);background:rgba(74,222,128,.10);border-color:rgba(74,222,128,.45)}
+.p-signal{color:var(--signal);background:rgba(255,138,61,.10);border-color:rgba(255,138,61,.45)}
+
+.led{width:20px;height:20px;position:relative;flex:none;display:inline-block}
+.led::before{content:"";position:absolute;left:5.8px;top:5.8px;width:8.4px;height:8.4px;border-radius:50%;background:#1a1a1d;box-shadow:inset 0 0 0 1px var(--steel-hi)}
+.led.on::before{background:var(--led-on);box-shadow:0 0 0 1.6px rgba(74,222,128,.26),0 0 0 3.3px rgba(74,222,128,.14),0 0 0 5.3px rgba(74,222,128,.07)}
+.led.warn::before{background:var(--led-warn);box-shadow:0 0 0 1.6px rgba(250,204,21,.26),0 0 0 3.3px rgba(250,204,21,.14),0 0 0 5.3px rgba(250,204,21,.07)}
+.led.on::after,.led.warn::after{content:"";position:absolute;left:7.4px;top:7.4px;width:2.6px;height:2.6px;border-radius:50%;background:rgba(255,255,255,.43)}
+
+.tg{width:38px;height:22px;border-radius:11px;background:var(--raised);border:1px solid var(--steel);position:relative;cursor:pointer;flex:none;display:inline-block}
+.tg::after{content:"";position:absolute;width:14px;height:14px;border-radius:50%;background:var(--smoke);top:3px;left:3px;transition:left .15s}
+.tg:hover{border-color:var(--steel-hi)}
+.tg.on{background:var(--toggle-on);border-color:transparent}
+.tg.on::after{background:#000;left:19px}
+.tg.dis{background:var(--raised);cursor:default}
+.tg.dis::after{background:var(--steel-hi)}
+
+.combo{height:30px;background:var(--raised);border:1px solid var(--steel);border-radius:8px;padding:0 26px 0 10px;display:inline-flex;align-items:center;font-size:14px;color:var(--bone);position:relative;cursor:pointer;flex:none;max-width:100%}
+.combo .ct{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.combo::after{content:"";position:absolute;right:10px;top:12px;border:4.5px solid transparent;border-top:5px solid var(--bone);border-bottom:0}
+.combo:hover{background:var(--hover);border-color:var(--steel-hi)}
+.combo.open{border-color:var(--steel-hi)}
+.combo.dis{color:var(--smoke);cursor:default}
+.combo.dis:hover{background:var(--raised);border-color:var(--steel)}
+.combo.dis::after{border-top-color:var(--smoke)}
+
+.popup{position:absolute;z-index:30;background:var(--graphite);border:1px solid var(--steel-hi);border-radius:10px;padding:6px;box-shadow:0 10px 28px rgba(0,0,0,.7);max-height:320px;overflow:auto;color:var(--bone)}
+.popup .opt{height:28px;display:flex;align-items:center;padding:0 10px;border-radius:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;margin-bottom:2px}
+.popup .opt:hover{background:var(--hover)}
+.popup .opt.sel{background:rgb(98,57,31);color:var(--signal)}
+
+.tip{position:absolute;z-index:40;background:var(--graphite);border:1px solid var(--steel-hi);border-radius:10px;padding:6px 8px;color:var(--ash);font-size:14px;max-width:340px;box-shadow:0 10px 28px rgba(0,0,0,.7);pointer-events:none}
+
+.lnk{cursor:pointer;border-bottom:1px solid transparent}
+.lnk:hover{border-bottom-color:var(--signal)}
+
+.seg{display:inline-flex;gap:2px;background:var(--raised);border:1px solid var(--steel);border-radius:9px;padding:3px;flex:none}
+.seg span{height:26px;padding:0 12px;display:flex;align-items:center;border-radius:7px;color:var(--ash);font-size:13.5px;position:relative;cursor:pointer;white-space:nowrap}
+.seg span:hover{background:#1c1c20}
+.seg span.on{background:var(--hover);color:var(--bone);cursor:default}
+.seg span.on::after{content:"";position:absolute;left:50%;bottom:3px;width:16px;margin-left:-8px;height:2px;background:var(--signal);border-radius:1px}
+.seg.dis span{color:var(--smoke);cursor:default}
+
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{height:28px;border-radius:99px;padding:0 11px;display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--smoke);border:1px solid var(--steel);cursor:pointer}
+.chip:hover{background:var(--raised);border-color:var(--steel-hi)}
+.chip.on{background:var(--hover);border-color:var(--steel-hi);color:var(--bone)}
+.chip.on:hover{background:var(--pressed);border-color:var(--ash)}
+.chip .ck{font:11px var(--icons);color:var(--signal)}
+.chip.dis{cursor:default}
+
+.inp{height:30px;background:var(--raised);border:1px solid var(--steel);border-radius:8px;padding:0 10px;color:var(--bone);font:12.5px var(--mono);outline:none}
+.inp:hover{border-color:var(--steel-hi)}
+.inp:focus{border-color:var(--signal)}
+.inp.bad{border-color:var(--led-err)}
+.inp.num{width:64px;text-align:center;font:14px var(--ui)}
+.inp.txt{width:280px;font:14px var(--ui)}
+
+.spin{width:22px;height:22px;animation:sp 0.9s linear infinite;flex:none}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+/* ---------- services table ---------- */
+.svc{display:grid;grid-template-columns:22fr 28fr 13fr 14fr 9fr 14fr;align-items:center}
+.svc.head{height:30px;font-size:12px;color:var(--smoke)}
+.svc.head>div:first-child{padding-left:30px}
+.svc.r{height:48px}
+.svc .c{display:flex;align-items:center;gap:8px;min-width:0}
+.svc .c.nm{gap:10px}
+.svc .c.end{justify-content:flex-end}
+.svc .name{font-weight:600;font-size:14.5px}
+.svc.pool .c.nm{padding-left:18px}
+.svc .two{display:flex;flex-direction:column;line-height:1.15}
+.svc .two .s{font-size:12px;color:var(--smoke)}
+
+/* ---------- sites ---------- */
+.site{display:flex;align-items:flex-start;gap:16px;padding:10px 0}
+.site .l{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.site .line1{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.site .host{font-weight:600;font-size:15px;color:var(--bone);margin-right:4px}
+.site .from{font:12px var(--mono);color:var(--smoke)}
+.site .info{display:flex;align-items:center;gap:4px;font-size:12.5px;color:var(--ash);margin-left:-4px}
+.site .info.noled{margin-left:0}
+.site .r{margin-top:0}
+.editor{background:var(--raised);border:1px solid var(--steel);border-radius:10px;padding:16px;margin:0 0 12px}
+.editor .ttl{font-weight:600;font-size:14.5px}
+.editor .combo{background:var(--raised)}
+.tool{display:flex;align-items:center;gap:16px;min-height:34px;margin-top:4px}
+.tool .tl{flex:1}
+.envrow{display:flex;align-items:center;gap:8px;margin-top:6px}
+.envrow .eq{color:var(--smoke);font-family:var(--mono)}
+.loglines{display:flex;flex-direction:column;gap:3px;padding:8px 0}
+.loglines div{font:12.5px var(--mono);color:var(--ash);white-space:pre-wrap}
+.placeholder{padding:18px 0;color:var(--smoke)}
+.pp{display:flex;align-items:center;gap:8px;padding:12px 18px;flex-wrap:wrap}
+
+/* ---------- "what's new" highlighting (mockup only) ---------- */
+.shownew .new{outline:1px dashed #22d3ee;outline-offset:3px;border-radius:6px;position:relative}
+.shownew .new::after{content:"New";position:absolute;top:-10px;right:-8px;font:600 9.5px/1 var(--ui);background:#22d3ee;color:#062a30;padding:2px 4px;border-radius:4px;z-index:2;pointer-events:none}
+.shownew .new.ins::after{top:2px;right:2px}
+.shownew .new.tagr::after{top:50%;right:auto;left:100%;margin-left:8px;transform:translateY(-50%)}
+</style>
+</head>
+<body>
+<div class="bar">
+  <b>Mockup</b>
+  <span class="hint">A PHP version per site, running side by side. Sample data; nothing here touches your machine. Try: change erp's PHP, add an environment value, choose the shop project, or switch to Nginx under Tools.</span>
+  <span class="sp"></span>
+  <label><input type="checkbox" id="shownew" checked> Highlight what's new</label>
+  <button id="reset">Reset</button>
+</div>
+<div class="stage">
+  <div class="window" id="win">
+    <div class="titlebar"><img id="tbicon" alt=""><span class="t">devstack</span><span class="wc">&#xE921;</span><span class="wc">&#xE922;</span><span class="wc x">&#xE8BB;</span></div>
+    <div class="app" id="app"></div>
+  </div>
+</div>
+<script>
+"use strict";
+const LOGO = "data:image/png;base64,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";
+const I = {HOME:"\uE80F",GLOBE:"\uE774",ADD:"\uE710",DOWNLOAD:"\uE896",CODE:"\uE943",DATABASE:"\uEE94",TOOLS:"\uE90F",LIST:"\uE8FD",SETTINGS:"\uE713",PLAY:"\uE768",STOP:"\uE71A",REFRESH:"\uE72C",OPEN:"\uE8A7",FOLDER:"\uE8B7",TERMINAL:"\uE756",MAIL:"\uE715",SHARE:"\uE72D",COPY:"\uE8C8",CHECK:"\uE73E",WARNING:"\uE7BA",EDIT:"\uE70F",LOCK:"\uE72E",CANCEL:"\uE711"};
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+// ------------------------------------------------------------------ sample data
+const PHP = ["php-8.6.0-ts","php-8.4.16-ts","php-8.3.29-ts","php-7.4.33-ts","php-7.1.33-ts"];
+const MYSQL = ["mysql-8.4.7","mysql-5.7.44"];
+const NODE = ["node-v24.11.1","node-v22.21.1"];
+const PYTHON = ["python-3.13.9"];
+const EXT8 = ["bz2","curl","exif","fileinfo","ftp","gd","gettext","gmp","intl","ldap","mbstring","mysqli","odbc","opcache","openssl","pdo_mysql","pdo_odbc","pdo_pgsql","pdo_sqlite","pgsql","shmop","soap","sockets","sodium","sqlite3","tidy","xsl","zip"];
+const EXT7 = ["bz2","curl","exif","fileinfo","ftp","gd2","gettext","gmp","imap","intl","ldap","mbstring","mysqli","odbc","opcache","openssl","pdo_mysql","pdo_odbc","pdo_pgsql","pdo_sqlite","pgsql","shmop","soap","sockets","sodium","sqlite3","tidy","xmlrpc","xsl"];
+// 7.1 still ships mcrypt (removed in 7.2) and has no sodium yet (added in 7.2)
+const EXT71 = EXT7.filter(n => n !== "sodium").concat("mcrypt").sort();
+const EXT_ON = ["curl","exif","fileinfo","gd","gd2","gettext","intl","mbstring","mysqli","opcache","openssl","pdo_mysql","pdo_sqlite","sodium","sqlite3","zip"];
+const POOL_BASE = 10997;   // the main pool keeps 10987-10996
+const RESERVED_ENV = ["PHPRC","PHP_INI_SCAN_DIR","PHP_FCGI_CHILDREN","PHP_FCGI_MAX_REQUESTS","SCRIPT_FILENAME","SCRIPT_NAME","DOCUMENT_ROOT","REMOTE_ADDR","PATH"];
+
+function initial(){
+  const S = {
+    page:"sites", web:"apache", defaultPhp:"php-8.6.0-ts", defaultMysql:"mysql-8.4.7", project:null,
+    sites:[
+      {name:"erp", stack:["PHP"], from:"www/erp", php:"php-7.4.33-ts", env:[], versions:{}, docroot:null, hasPublic:false},
+      {name:"finance-shariah", stack:["PHP","Node"], from:"www/finance-shariah/public", php:null, env:[], versions:{}, docroot:null, hasPublic:true, envFiles:[".env",".env.example"]},
+      {name:"pos", stack:["PHP","Node"], from:"www/pos/public", php:null, env:[["APP_ENV","maktaba"]], versions:{}, docroot:null, hasPublic:true, envFiles:[".env",".env.example",".env.maktaba"]},
+      {name:"shop", stack:["PHP","Node"], from:"www/shop/public", php:null, env:[], versions:{php:"php-8.3.29-ts", mysql:"mysql-5.7.44"}, docroot:null, hasPublic:true, envFiles:[".env",".env.example",".env.staging"]},
+    ],
+    services:[
+      {id:"mysql", name:"MySQL", tool:"mysql", installed:true, versions:MYSQL, ports:"3306", status:"running", enabled:true},
+      {id:"postgresql", name:"PostgreSQL", tool:"postgresql", installed:false},
+      {id:"mongodb", name:"MongoDB", tool:"mongodb", installed:false},
+      {id:"redis", name:"Redis", tool:"redis", installed:true, versions:["redis-7.4.6"], active:"redis-7.4.6", ports:"6379", status:"stopped", enabled:false},
+      {id:"memcached", name:"Memcached", tool:"memcached", installed:false},
+      {id:"mailpit", name:"Mailpit", tool:"mailpit", installed:true, versions:["mailpit-1.27.11"], active:"mailpit-1.27.11", ports:"1025, 8025", status:"running", enabled:true},
+      {id:"php", name:"PHP", tool:"php"},
+      {id:"apache", name:"Apache", tool:"apache", installed:true, versions:["apache-2.4.65"], active:"apache-2.4.65", ports:"80, 443", status:"running", enabled:true},
+      {id:"nginx", name:"Nginx", tool:"nginx", installed:true, versions:["nginx-1.29.3"], active:"nginx-1.29.3", ports:"80, 443", status:"stopped", enabled:false},
+    ],
+    poolBase:{}, starting:new Set(), busy:false, editing:null, extTab:0, ext:{},
+    ssl:true, lan:false,
+    prefs:{memory_limit:"512M", upload:"64M", post:"64M", max_exec:"300", tz:"Asia/Karachi", build:"ts", children:"10", siteChildren:"4", autoUpdate:true, autoSwitch:false},
+    prefDraft:null, settingsTab:1,
+    log:[
+      "09:41:02  Starting MySQL 8.4.7",
+      "09:41:05  MySQL is running on 3306",
+      "09:41:05  Mailpit is running on 1025, 8025",
+      "09:41:06  PHP 7.4.33: started 4 php-cgi processes for erp.test on ports 10997–11000",
+      "09:41:07  Apache is running on 80, 443 with PHP 8.6.0",
+      "09:41:07  Sites: erp.test (PHP 7.4.33), finance-shariah.test, pos.test, shop.test",
+    ],
+  };
+  for (const v of PHP) S.ext[v] = Object.fromEntries(extList(v).map(n => [n, EXT_ON.includes(n) || (v.startsWith("php-7") && n === "soap") || n === "mcrypt"]));
+  S.prefDraft = {...S.prefs};
+  return S;
+}
+let S;
+
+// ------------------------------------------------------------------ derived state
+const vnum = f => (f.match(/\d+(\.\d+)+/) || [f])[0];
+const host = s => s.name + ".test";
+const extList = v => v.startsWith("php-7.1") ? EXT71 : v.startsWith("php-7") ? EXT7 : EXT8;
+const site = n => S.sites.find(s => s.name === n);
+const svc = id => S.services.find(s => s.id === id);
+const projectSite = () => S.project ? site(S.project) : null;
+const mainPhp = () => (projectSite() && projectSite().versions.php) || S.defaultPhp;
+const mysqlActive = () => (projectSite() && projectSite().versions.mysql) || S.defaultMysql;
+const webSvc = () => S.web ? svc(S.web) : null;
+const webName = () => S.web === "nginx" ? "Nginx" : "Apache";
+const webUp = () => !!webSvc() && webSvc().status === "running";
+const siteChildren = () => Math.max(1, parseInt(S.prefs.siteChildren, 10) || 4);
+const mainChildren = () => Math.max(4, parseInt(S.prefs.children, 10) || 10);
+
+function poolMap(){
+  const main = mainPhp(), m = new Map();
+  for (const s of S.sites) if (s.php && s.php !== main) { if (!m.has(s.php)) m.set(s.php, []); m.get(s.php).push(s.name); }
+  return m;
+}
+// Gives each version a block of ports that stays put while it runs.
+function allocPools(){
+  const m = poolMap(), n = siteChildren();
+  for (const v of Object.keys(S.poolBase)) if (!m.has(v)) delete S.poolBase[v];
+  for (const v of [...m.keys()].sort((a, b) => PHP.indexOf(a) - PHP.indexOf(b))) {
+    if (S.poolBase[v]) continue;
+    const used = Object.values(S.poolBase);
+    let b = POOL_BASE;
+    while (used.some(u => b < u + n && u < b + n)) b += n;
+    S.poolBase[v] = b;
+  }
+}
+function pools(){
+  const m = poolMap(), n = siteChildren();
+  return [...m.keys()].sort((a, b) => PHP.indexOf(a) - PHP.indexOf(b)).map(v => ({v, sites:m.get(v), from:S.poolBase[v], to:S.poolBase[v] + n - 1}));
+}
+const poolOf = v => pools().find(p => p.v === v);
+const poolState = p => !webUp() ? "stopped" : S.starting.has(p.v) ? "starting" : "running";
+const portsText = p => `${p.from}–${p.to}`;
+
+function runningNames(){
+  const out = [];
+  for (const r of S.services) {
+    if (r.id === "php") {
+      if (S.web === "nginx" && webUp()) out.push("PHP");
+      for (const p of pools()) if (poolState(p) === "running") out.push("PHP " + vnum(p.v));
+    } else if (r.status === "running") out.push(r.name);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ widgets
+let COMBOS = {};
+function btn(kind, icon, label, a, attrs = "", enabled = true, tip = "", extra = ""){
+  return `<span class="btn ${kind}${label ? "" : " io"}${enabled ? "" : " dis"} ${extra}" data-a="${enabled ? a : ""}" ${attrs} ${tip ? `data-tip="${esc(tip)}"` : ""}>${icon ? `<span class="ic">${icon}</span>` : ""}${label ? `<span>${esc(label)}</span>` : ""}</span>`;
+}
+const pill = (t, c = "p-smoke", tip = "", extra = "") => `<span class="pill ${c} ${extra}" ${tip ? `data-tip="${esc(tip)}"` : ""}>${esc(t)}</span>`;
+const led = k => `<span class="led ${k}"></span>`;
+const toggle = (on, a, attrs = "", enabled = true, tip = "") => `<span class="tg${on ? " on" : ""}${enabled ? "" : " dis"}" data-a="${enabled ? a : ""}" ${attrs} ${tip ? `data-tip="${esc(tip)}"` : ""}></span>`;
+const link = (t, a, attrs = "", cls = "muted", size = 13) => `<span class="lnk ${cls}" style="font-size:${size}px;${cls ? "" : "color:var(--bone)"}" data-a="${a}" ${attrs}>${esc(t)}</span>`;
+function combo(id, text, width, opts, pick, enabled = true){
+  COMBOS[id] = {opts, pick};
+  return `<span class="combo${enabled ? "" : " dis"}" style="width:${width}px" data-a="${enabled ? "combo" : ""}" data-id="${id}"><span class="ct">${esc(text)}</span></span>`;
+}
+function seg(options, selected, a, enabled = true){
+  return `<span class="seg${enabled ? "" : " dis"}">${options.map((o, i) => `<span class="${i === selected ? "on" : ""}" data-a="${enabled && i !== selected ? a : ""}" data-i="${i}">${esc(o)}</span>`).join("")}</span>`;
+}
+const chip = (label, on, a, attrs) => `<span class="chip${on ? " on" : ""}" data-a="${a}" ${attrs}>${on ? `<span class="ck">${I.CHECK}</span>` : ""}${esc(label)}</span>`;
+const spinner = () => `<svg class="spin" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-dasharray="32 60" stroke-linecap="round"/></svg>`;
+const header = (title, sub, actions = []) => `<div class="ph"><div class="l"><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div><div class="row-r">${actions.join("")}</div></div>`;
+const srow = (title, desc, controls = [], extra = "") => `<div class="srow ${extra}"><div class="sl"><div class="st">${title}</div>${desc ? `<div class="sd">${desc}</div>` : ""}</div><div class="row-r">${controls.join("")}</div></div>`;
+const hl = () => `<div class="hl"></div>`;
+
+// ------------------------------------------------------------------ sidebar
+const NAV = [
+  [["overview","Overview",I.HOME],["sites","Sites",I.GLOBE],["new","New project",I.ADD]],
+  [["install","Install",I.DOWNLOAD],["php","PHP",I.CODE],["databases","Databases",I.DATABASE]],
+  [["tools","Tools",I.TOOLS],["logs","Logs",I.LIST],["settings","Settings",I.SETTINGS]],
+];
+function sidebar(){
+  const n = runningNames().length;
+  return `<div class="side">
+    <div class="brand"><img src="${LOGO}" alt=""><div><div class="n">devstack</div><div class="v">version 1.1.0</div></div></div>
+    <div class="navs">${NAV.map((g, i) => (i ? `<div class="navsep"></div>` : "") + g.map(([id, t, ic]) =>
+      `<div class="nav${S.page === id ? " sel" : ""}" data-a="nav" data-p="${id}"><span class="ic">${ic}</span>${t}</div>`).join("")).join("")}</div>
+    <div class="sidefoot">
+      <div class="run">${led(n ? "on" : "off")}${n === 0 ? "Nothing running" : n === 1 ? "1 service running" : n + " services running"}</div>
+      <div class="fold"><span class="lnk" data-tip="D:\\devstack">Folder: devstack</span></div>
+    </div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ Overview
+function serviceRow(r){
+  const busy = S.busy, up = r.status === "running";
+  let ver;
+  if (!r.installed) ver = link("Install…", "noop", "", "muted", 13.5);
+  else if (r.id === "mysql" && projectSite() && projectSite().versions.mysql)
+    ver = `<span>${esc(mysqlActive())}</span>${pill("project", "p-ash", "Set by the chosen project. Change it on the Sites page, or choose Default versions.")}`;
+  else {
+    const cur = r.id === "mysql" ? S.defaultMysql : r.active;
+    ver = combo("ver-" + r.id, cur, 190, r.versions.map(v => ({label:v, val:v, sel:v === cur})), v => setVersion(r.id, v));
+  }
+  const [st, col] = !r.installed ? ["Not installed", "faint"] : up ? ["Running", "ok"] : ["Stopped", "muted"];
+  return `<div class="svc r">
+    <div class="c nm">${led(up ? "on" : "off")}<span class="name" style="color:${r.installed ? "var(--bone)" : "var(--ash)"}">${r.name}</span></div>
+    <div class="c">${ver}</div>
+    <div class="c mono small muted">${r.installed ? r.ports : ""}</div>
+    <div class="c ${col}">${st}</div>
+    <div class="c">${r.installed || r.enabled ? toggle(r.enabled, "enable", `data-id="${r.id}"`, !busy, "Include in Start all") : toggle(false, "enable", `data-id="${r.id}"`, !busy, "Include in Start all")}</div>
+    <div class="c end">${r.installed ? btn("secondary", up ? I.STOP : I.PLAY, up ? "Stop" : "Start", "svc", `data-id="${r.id}"`, (up || r.enabled) && !busy) : ""}</div>
+  </div>`;
+}
+function phpMainRow(){
+  const busy = S.busy, nginx = S.web === "nginx", up = webUp();
+  let ver;
+  if (projectSite() && projectSite().versions.php)
+    ver = `<span>${esc(mainPhp())}</span>${pill("project", "p-ash", "Set by the chosen project. Change it on the Sites page, or choose Default versions.")}`;
+  else ver = combo("ver-php", S.defaultPhp, 190, PHP.map(v => ({label:v, val:v, sel:v === S.defaultPhp})), v => setDefaultPhp(v), !busy);
+  const status = !S.web ? `<span class="muted">Stopped</span>` : nginx ? (up ? `<span class="ok">Running</span>` : `<span class="muted">Stopped</span>`) : `<span class="${up ? "ok" : "muted"}">Inside Apache</span>`;
+  return `<div class="svc r">
+    <div class="c nm">${led(up ? "on" : "off")}<span class="two"><span class="name">PHP</span><span class="s"><span class="new tagr">Main</span></span></span></div>
+    <div class="c">${ver}</div>
+    <div class="c mono small muted">${nginx ? `10987–${10986 + mainChildren()}` : ""}</div>
+    <div class="c">${status}</div>
+    <div class="c"><span class="faint" data-tip="PHP runs whenever the web server needs it">Auto</span></div>
+    <div class="c end">${nginx && up ? btn("secondary", I.STOP, "Stop", "svc", `data-id="${S.web}"`, !busy) : ""}</div>
+  </div>`;
+}
+function poolRow(p){
+  const st = poolState(p), busy = S.busy;
+  const [txt, col, l] = st === "running" ? ["Running", "ok", "on"] : st === "starting" ? ["Starting…", "warn", "warn"] : ["Stopped", "muted", "off"];
+  return `<div class="hl"></div><div class="svc r pool new ins">
+    <div class="c nm">${led(l)}<span class="two"><span class="name">PHP ${vnum(p.v)}</span><span class="s">Own pool</span></span></div>
+    <div class="c"><span>${esc(p.v)}</span>${pill(p.sites.join(", "), "p-ash", "Sites that run on this version: " + p.sites.map(n => n + ".test").join(", "))}</div>
+    <div class="c mono small muted">${portsText(p)}</div>
+    <div class="c ${col}">${txt}</div>
+    <div class="c"><span class="faint" data-tip="Runs while the web server runs and a site uses this version">Auto</span></div>
+    <div class="c end">${st !== "stopped" ? btn("secondary", I.REFRESH, "Restart", "restartpool", `data-v="${p.v}"`, !busy && st === "running") : ""}</div>
+  </div>`;
+}
+function pageOverview(){
+  const busy = S.busy, run = runningNames(), ps = projectSite();
+  let h = header("Overview", run.length ? "Running: " + run.join(", ") : "Everything is stopped.", [
+    btn("primary", I.PLAY, "Start all", "startall", "", !busy),
+    btn("secondary", I.STOP, "Stop all", "stopall", "", !busy),
+    btn("ghost", I.REFRESH, "Reload", "reload", "", !busy, "Regenerate configs and restart only what changed"),
+    busy ? spinner() : "",
+  ]);
+  const opts = [{label:"Default versions", val:"", sel:!S.project}, ...S.sites.map(s => ({label:Object.keys(s.versions).length ? s.name : s.name + " (default versions)", val:s.name, sel:S.project === s.name}))];
+  const pv = ps ? Object.entries(ps.versions) : [];
+  h += `<div class="panel pp"><span class="strong">Project</span><span style="width:4px"></span>${combo("project", S.project || "Default versions", 230, opts, v => chooseProject(v || null), !busy)}<span style="width:6px"></span>${
+    pv.length ? pv.map(([t, v]) => pill(t === "php" ? "PHP " + vnum(v) : "MySQL " + vnum(v), "p-ash")).join("")
+              : `<span class="muted">${S.project ? "This project uses the default versions." : "Start all uses each tool's default version."}</span>`
+  }<span style="flex:1"></span>${link("Set versions per project", "nav", 'data-p="sites"')}</div><div style="height:14px"></div>`;
+  h += `<div class="panel"><div class="svc head">${["Service","Version","Port","Status","Start all",""].map(t => `<div>${t}</div>`).join("")}</div>`;
+  for (const r of S.services) {
+    h += hl();
+    if (r.id === "php") { h += phpMainRow(); for (const p of pools()) h += poolRow(p); }
+    else h += serviceRow(r);
+  }
+  h += `</div><div class="sec">Open</div><div style="display:flex;flex-wrap:wrap;gap:8px">${
+    [[I.OPEN,"localhost"],[I.DATABASE,"Database"],[I.TERMINAL,"Terminal"],[I.MAIL,"Mail inbox"],[I.FOLDER,"www folder"],[I.FOLDER,"devstack folder"]].map(([i, t]) => btn("secondary", i, t, "noop")).join("")
+  }</div>`;
+  h += `<div style="display:flex;align-items:center;margin:22px 0 6px"><span style="font:17px var(--display);flex:1">Activity</span>${link("All logs", "nav", 'data-p="logs"')}</div>`;
+  h += `<div class="panel"><div class="loglines">${S.log.slice(-8).map(l => `<div style="color:${lineColor(l)}">${esc(l)}</div>`).join("")}</div></div>`;
+  return h;
+}
+const lineColor = l => l.includes("ERROR") ? "var(--led-err)" : (l.includes("WARNING") || l.includes("FAILED")) ? "var(--led-warn)" : "var(--ash)";
+
+// ------------------------------------------------------------------ Sites
+function siteRow(s){
+  const chosen = S.project === s.name, editing = S.editing && S.editing.name === s.name, busy = S.busy;
+  const own = s.php && s.php !== mainPhp() ? poolOf(s.php) : null;
+  let l = `<div class="line1"><span class="host lnk" data-a="noop" data-tip="https://${host(s)}">${host(s)}</span>`;
+  if (chosen) l += pill("Chosen project", "p-on");
+  for (const t of s.stack) l += pill(t);
+  l += pill("HTTPS");
+  if (s.php) l += pill("PHP " + vnum(s.php), "p-ash", own ? "This site always runs on its own PHP" : "This site's own PHP, the same as the main PHP right now", "new");
+  l += `</div><div class="from" data-tip="D:/devstack/${esc(s.from)}">${esc(s.from)}</div>`;
+  if (own) {
+    const st = poolState(own);
+    l += `<div class="info new">${led(st === "running" ? "on" : st === "starting" ? "warn" : "off")}Own PHP ${vnum(s.php)} pool on ports ${portsText(own)}${st === "stopped" ? ", starts with the web server" : ""}</div>`;
+  } else if (s.php) {
+    l += `<div class="info noled new">PHP ${vnum(s.php)} is the main PHP right now, so it needs no pool of its own</div>`;
+  }
+  if (s.env.length) {
+    const ae = s.env.find(([k]) => k.toUpperCase() === "APP_ENV");
+    const reads = ae && s.envFiles && s.envFiles.includes(".env." + ae[1]) ? `<span class="faint">&nbsp;· Laravel reads .env.${esc(ae[1])}</span>` : "";
+    l += `<div class="info noled new" data-tip="Values this site's code can read. Change them in Settings.">Environment:&nbsp;<span class="mono" style="font-size:12px;color:var(--bone)">${s.env.map(([k, v]) => esc(k + "=" + v)).join("  ")}</span>${reads}</div>`;
+  }
+  const uses = Object.entries(s.versions).map(([t, v]) => (t === "php" ? "PHP " : t === "mysql" ? "MySQL " : t === "nodejs" ? "Node.js " : "Python ") + vnum(v));
+  if (uses.length) l += `<div class="info noled">Uses ${uses.join(", ")}</div>`;
+  const r = [
+    btn("ghost", I.OPEN, "", "noop", "", true, "Open in the browser"),
+    btn("ghost", I.FOLDER, "", "noop", "", true, "Open the project folder"),
+    btn("ghost", I.SHARE, "", "noop", "", true, "Share: get a public link through ngrok"),
+    btn(editing ? "secondary" : "ghost", I.SETTINGS, "Settings", "edit", `data-s="${s.name}"`, true, "The web folder, this site's own PHP and environment, and the versions this project uses"),
+    chosen ? btn("secondary", "", "Use defaults", "project", 'data-s=""', !busy, "Go back to the default versions")
+           : btn("secondary", I.PLAY, "Use this project", "project", `data-s="${s.name}"`, !busy, "Switch to this project's versions (running services restart with them)"),
+  ];
+  return `<div class="site"><div class="l">${l}</div><div class="row-r r">${r.join("")}</div></div>`;
+}
+function envError(d){
+  const seen = new Set();
+  for (const [k, v] of d.env) {
+    if (!k && !v) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return `“${k || "(empty)"}” can't be a name: use letters, digits and _, not starting with a digit.`;
+    const K = k.toUpperCase();
+    if (RESERVED_ENV.includes(K) || K.startsWith("HTTP_")) return `${k} is set by devstack or the browser, so a site can't change it.`;
+    if (seen.has(K)) return `${k} is listed twice.`;
+    seen.add(K);
+    if (/[\r\n"\\]/.test(v)) return `The value of ${k} can't hold quotes, backslashes or line breaks.`;
+  }
+  return "";
+}
+// The short explanation under "What is this?".
+function envHelp(){
+  const p = (title, text) => `<div style="margin-bottom:10px"><div class="strong" style="font-size:13.5px;color:var(--bone)">${title}</div><div style="font-size:12.5px;color:var(--ash);margin-top:1px">${text}</div></div>`;
+  const code = t => `<span class="mono" style="font-size:12px;color:var(--bone)">${t}</span>`;
+  return `<div style="background:var(--graphite);border:1px solid var(--steel);border-radius:10px;padding:14px 16px 6px;margin:2px 0 10px">
+    ${p("What it does", `Gives this site a few named values, like little notes, that its code can read. Only this site gets them, even when other sites run on the same PHP. Nothing in the project folder changes.`)}
+    ${p("Why it's here", `Some apps change what they do based on such a note. The usual case is a Laravel project with two settings files: ${code(".env")} for normal work and, for example, ${code(".env.maktaba")} for another setup. The note ${code("APP_ENV")} tells Laravel which one to read, so you switch setups without editing any file. With one ${code(".env")}, leave this empty.`)}
+    ${p("How it works", `Each time a page of this site loads, devstack hands these values to PHP along with the request. The code reads them with ${code("getenv('APP_ENV')")}. Saving reloads the web server; the next page load sees the change.`)}
+    <div style="display:grid;grid-template-columns:auto auto;justify-content:start;column-gap:28px;row-gap:4px;font-size:12.5px;color:var(--ash);margin:0 0 10px">
+      <span class="faint">You add here</span><span class="faint">Laravel reads</span>
+      <span>(nothing)</span>${code(".env")}
+      ${code("APP_ENV = maktaba")}${code(".env.maktaba")}
+    </div>
+    <div class="faint" style="font-size:12px;margin-bottom:8px">${code(".env.example")} is only a template that comes with the code; Laravel never reads it.</div>
+  </div>`;
+}
+// One line that says what APP_ENV will do in this project (Laravel projects only).
+function envHint(d, s){
+  if (!s.envFiles) return "";
+  const extra = s.envFiles.filter(f => f !== ".env" && f !== ".env.example");
+  const pair = d.env.find(([k]) => k.toUpperCase() === "APP_ENV");
+  const code = t => `<span class="mono" style="font-size:12px;color:var(--bone)">${esc(t)}</span>`;
+  if (pair && pair[1]) {
+    const f = ".env." + pair[1];
+    return s.envFiles.includes(f)
+      ? `<span class="faint small">Laravel will read ${code(f)} instead of ${code(".env")}.</span>`
+      : `<span class="warn small">This project has no ${code(f)}, so Laravel will still read ${code(".env")}.</span>`;
+  }
+  if (extra.length) {
+    const name = extra[0].slice(5);
+    return `<span class="faint small">This project also has ${code(extra[0])}. To make Laravel read it instead of ${code(".env")}, add APP_ENV = ${esc(name)}.</span> ${link("Add it", "envquick", `data-v="${esc(name)}"`, "muted", 12.5)}`;
+  }
+  return "";
+}
+function editor(){
+  const d = S.editing, s = site(d.name);
+  const main = mainPhp();
+  let h = `<div class="editor"><div class="ttl">Settings for ${esc(d.name)}</div>`;
+  const auto = `Automatic (${s.hasPublic ? "public" : "the project folder"})`;
+  const cur = d.docroot === null ? auto : d.docroot === "." ? "The project folder" : d.docroot;
+  const dopts = [{label:auto, val:null, sel:d.docroot === null}];
+  if (s.hasPublic) dopts.push({label:"The project folder", val:".", sel:d.docroot === "."});
+  h += srow("Web folder", "The folder the site is served from: the one that holds index.php", [
+    btn("secondary", I.FOLDER, "Choose…", "noop"),
+    combo("docroot", cur, 260, dopts, v => { d.docroot = v; }),
+  ]);
+  h += hl();
+  // NEW: this site's own PHP
+  const popts = [{label:`Follow the main PHP (${main})`, val:null, sel:!d.php}, ...PHP.map(v => ({label:v, val:v, sel:d.php === v}))];
+  h += `<div class="new ins" style="border-radius:8px">`;
+  h += srow("PHP for this site", "Runs next to your other sites in its own php-cgi pool. Switching the default version or a project leaves it alone.", [
+    combo("sitephp", d.php || `Follow the main PHP (${main})`, 260, popts, v => { d.php = v; }),
+  ]);
+  if (d.php && d.php !== main) {
+    const p = poolOf(d.php);
+    const ports = p ? portsText(p) : "the next free ports from " + POOL_BASE;
+    h += `<div class="faint small" style="margin:-4px 0 10px">${p ? "Shares the" : "Starts a"} pool of ${siteChildren()} php-cgi processes (${ports}${p && p.sites.filter(n => n !== d.name).length ? ", also used by " + p.sites.filter(n => n !== d.name).map(n => n + ".test").join(", ") : ""}). It uses PHP ${vnum(d.php)}'s own php.ini and extensions: see the PHP page.</div>`;
+  } else if (d.php) {
+    h += `<div class="faint small" style="margin:-4px 0 10px">${esc(d.php)} is the main PHP right now, so no extra pool is needed. If the main PHP changes, this site keeps ${esc(d.php)}.</div>`;
+  }
+  h += `</div>`;
+  h += hl();
+  // NEW: environment
+  h += `<div class="new ins" style="border-radius:8px;padding-bottom:10px">`;
+  h += srow("Environment", `Named values this site's code can read. Most sites don't need any. ${link(S.envHelp ? "Hide the explanation" : "What is this?", "envhelp", "", "", 12.5)}`, [
+    btn("secondary", I.ADD, "Add a value", "envadd"),
+  ]);
+  if (S.envHelp) h += envHelp();
+  d.env.forEach(([k, v], i) => {
+    h += `<div class="envrow"><input class="inp" style="width:200px" spellcheck="false" placeholder="NAME" value="${esc(k)}" data-env="${i}" data-k="0"><span class="eq">=</span><input class="inp" style="flex:1" spellcheck="false" placeholder="value" value="${esc(v)}" data-env="${i}" data-k="1">${btn("ghost", I.CANCEL, "", "envdel", `data-i="${i}"`, true, "Remove")}</div>`;
+  });
+  if (!d.env.length) h += `<div class="faint small">None. Most sites don't need any.</div>`;
+  h += `<div id="envhint" style="margin-top:6px">${envHint(d, s)}</div>`;
+  h += `<div class="err" id="enverr" style="margin-top:4px">${esc(envError(d))}</div></div>`;
+  h += hl();
+  // existing: project versions
+  h += `<div style="height:10px"></div><div class="strong">Versions</div><div class="muted small" style="margin-top:-1px">Choosing this project switches to these. Tools left on Default use the default version.</div><div style="height:4px"></div>`;
+  const tools = [["php","PHP",PHP,S.defaultPhp],["mysql","MySQL / MariaDB",MYSQL,S.defaultMysql],["postgresql","PostgreSQL",[],null],["nodejs","Node.js",NODE,NODE[0]],["python","Python",PYTHON,PYTHON[0]]];
+  for (const [t, label, list, def] of tools) {
+    let ctl;
+    if (t === "php" && d.php) ctl = `<span class="faint new">Set above: this site always uses ${esc(d.php)}</span>`;
+    else if (!list.length) ctl = `<span class="faint">None installed.</span>${link("Install", "noop")}`;
+    else {
+      const dt = `Default (${def})`;
+      ctl = combo("pv-" + t, d.versions[t] || dt, 260, [{label:dt, val:null, sel:!d.versions[t]}, ...list.map(v => ({label:v, val:v, sel:d.versions[t] === v}))], v => { if (v) d.versions[t] = v; else delete d.versions[t]; });
+    }
+    h += `<div class="tool"><span class="tl">${label}</span>${ctl}</div>`;
+  }
+  const bad = !!envError(d);
+  h += `<div style="display:flex;gap:8px;margin-top:12px">${btn("primary", I.CHECK, "Save", "save", 'id="savebtn"', !bad)}${btn("ghost", "", "Cancel", "cancel")}</div></div>`;
+  return h;
+}
+function pageSites(){
+  let h = header("Sites", "Every folder in www opens at https://name.test", [
+    btn("primary", I.ADD, "New project", "nav", 'data-p="new"'),
+    btn("secondary", I.FOLDER, "Open www", "noop"),
+  ]);
+  h += `<div class="panel">`;
+  S.sites.forEach((s, i) => {
+    if (i) h += hl();
+    h += siteRow(s);
+    if (S.editing && S.editing.name === s.name) h += editor();
+  });
+  h += `</div><div style="display:flex;gap:8px;margin-top:12px;align-items:center"><span class="faint">Aliases, another host name and HTTPS per site are set in usr/sites.json.</span>${link("Edit it", "noop")}</div>`;
+  return h;
+}
+
+// ------------------------------------------------------------------ PHP
+function pagePhp(){
+  const busy = S.busy, main = mainPhp(), nginx = S.web === "nginx", ps = pools();
+  let h = header("PHP", "Main: " + main, [btn("secondary", I.DOWNLOAD, "Install a version", "nav", 'data-p="install"')]);
+  h += `<div class="panel">`;
+  const overridden = projectSite() && projectSite().versions.php;
+  h += srow("Main version", (nginx ? "Runs as a pool of php-cgi processes." : "Thread-safe build: Apache loads it as a module.") + ` <span class="new">Every site without its own PHP uses it.</span>`, [
+    overridden ? `<span style="display:inline-flex;align-items:center;gap:8px"><span>${esc(main)}</span>${pill("project", "p-ash")}</span>` : combo("php-version", S.defaultPhp, 240, PHP.map(v => ({label:v, val:v, sel:v === S.defaultPhp})), v => setDefaultPhp(v), !busy),
+  ]);
+  h += hl() + srow("php.ini additions", "Your own settings, added to the end of each generated php.ini", [btn("secondary", I.EDIT, "Edit", "noop")]);
+  h += hl() + srow("Limits and timezone", "memory_limit, upload size, max_execution_time, date.timezone", [btn("secondary", I.SETTINGS, "Open in Settings", "nav", 'data-p="settings"')]);
+  h += hl() + srow("Updates", "Adds new patch releases of the PHP versions you have", [btn("secondary", I.REFRESH, "Check now", "noop")]);
+  h += `</div>`;
+
+  // NEW: versions in use, side by side
+  h += `<div class="new ins" style="border-radius:12px;margin-top:22px"><div class="sec" style="margin-top:0">Running side by side</div>`;
+  h += `<div class="muted" style="margin-bottom:8px">A site can have its own PHP (Sites, then Settings). Each extra version runs as its own pool of php-cgi processes, at the same time as the main one.</div>`;
+  h += `<div class="panel">`;
+  const mainSites = S.sites.filter(s => !s.php || s.php === main).map(host);
+  const mainUp = webUp();
+  h += srow(`<span style="display:inline-flex;align-items:center;gap:8px;margin-left:-4px">${led(mainUp ? "on" : "off")}PHP ${vnum(main)} ${pill("Main", "p-ash")}</span>`,
+    `<span style="padding-left:24px;display:inline-block">${nginx ? `${mainChildren()} php-cgi processes, ports 10987–${10986 + mainChildren()}` : "Inside Apache"} · ${mainSites.length ? mainSites.join(", ") : "no sites"}</span>`, []);
+  for (const p of ps) {
+    const st = poolState(p);
+    h += hl() + srow(`<span style="display:inline-flex;align-items:center;gap:8px;margin-left:-4px">${led(st === "running" ? "on" : st === "starting" ? "warn" : "off")}PHP ${vnum(p.v)}</span>`,
+      `<span style="padding-left:24px;display:inline-block">${siteChildren()} php-cgi processes, ports ${portsText(p)} · ${p.sites.map(n => n + ".test").join(", ")}${st === "stopped" ? " · starts with the web server" : ""}</span>`,
+      [btn("secondary", I.REFRESH, "Restart", "restartpool", `data-v="${p.v}"`, !busy && st === "running")]);
+  }
+  if (!ps.length) h += hl() + `<div class="placeholder">No site has its own PHP yet. Every site runs on PHP ${vnum(main)}.</div>`;
+  h += `</div></div>`;
+
+  // Extensions, per version
+  const inUse = [main, ...ps.map(p => p.v)];
+  if (S.extTab >= inUse.length) S.extTab = 0;
+  const v = inUse[S.extTab];
+  h += `<div style="display:flex;align-items:center;margin:22px 0 6px;gap:12px"><span style="font:17px var(--display);flex:1">Extensions</span>${
+    inUse.length > 1 ? `<span class="new">${seg(inUse.map((x, i) => "PHP " + vnum(x) + (i === 0 ? " · main" : "")), S.extTab, "exttab", !busy)}</span>` : ""}</div>`;
+  h += `<div class="muted" style="margin-bottom:8px">Click to turn one on or off. ${S.extTab === 0 ? "The web server restarts to apply it." : `<span class="new">Only the PHP ${vnum(v)} pool restarts (${poolOf(v).sites.map(n => n + ".test").join(", ")}).</span>`}</div>`;
+  h += `<div class="chips">${Object.entries(S.ext[v]).map(([n, on]) => chip(n, on, busy ? "" : "ext", `data-v="${v}" data-n="${n}"`)).join("")}</div>`;
+  return h;
+}
+
+// ------------------------------------------------------------------ Tools, Settings, Logs, others
+function pageTools(){
+  const busy = S.busy;
+  let h = header("Tools", "Web server, HTTPS, PATH and maintenance");
+  h += `<div class="panel">`;
+  h += srow("Web server", "Serves the sites in www", [seg(["Apache", "Nginx", "None"], S.web === "apache" ? 0 : S.web === "nginx" ? 1 : 2, "web", !busy)]);
+  h += hl() + srow("HTTPS for all sites", "Each site gets a certificate from the local CA", [toggle(S.ssl, "ssl", "", !busy)]);
+  h += hl() + srow("Trust the local CA", "So browsers open https://name.test without a warning", [btn("secondary", I.LOCK, "Trust", "noop")]);
+  h += hl() + srow("Other devices on your network", S.lan ? "On: anyone on your network can browse everything in www at this computer's IP address" : "Off: only this computer can open your sites", [toggle(S.lan, "lan", "", !busy)]);
+  h += `</div><div class="placeholder">The rest of this page doesn't change with this feature.</div>`;
+  return h;
+}
+function pageSettings(){
+  const d = S.prefDraft, dirty = JSON.stringify(d) !== JSON.stringify(S.prefs);
+  let h = header("Settings", "Saved in settings.json next to devstack.exe", [
+    btn("primary", I.CHECK, "Save changes", "savesettings", 'id="savesettings"', dirty),
+    btn("ghost", "", "Discard", "discard", 'id="discard"', dirty),
+  ]);
+  h += seg(["General", "PHP", "Ports", "Backups and sharing", "Laragon"], S.settingsTab, "settab") + `<div style="height:14px"></div><div class="panel">`;
+  if (S.settingsTab !== 1) h += `<div class="placeholder">Not part of this mockup: this tab doesn't change with this feature.</div>`;
+  else {
+    const txt = (t, desc, k) => srow(t, desc, [`<input class="inp txt" spellcheck="false" value="${esc(d[k])}" data-pref="${k}">`]);
+    const num = (t, desc, k, extra = "") => srow(t, desc, [`<input class="inp num" spellcheck="false" value="${esc(d[k])}" data-pref="${k}" inputmode="numeric">`], extra);
+    h += txt("memory_limit", "", "memory_limit") + hl() + txt("upload_max_filesize", "", "upload") + hl() + txt("post_max_size", "", "post") + hl();
+    h += num("max_execution_time", "Seconds; 0 means no limit", "max_exec") + hl();
+    h += txt("date.timezone", "For example Asia/Karachi or Europe/London", "tz") + hl();
+    h += srow("Build for new installs", "ts works inside Apache; nts runs as php-cgi", [seg(["ts", "nts"], d.build === "ts" ? 0 : 1, "prefbuild")]) + hl();
+    h += num("php-cgi processes", "For the main PHP with Nginx; each handles one request at a time", "children") + hl();
+    h += `<div class="new ins" style="border-radius:8px">` + num("php-cgi processes for a site's own PHP", "For each extra version a site uses; each handles one request at a time", "siteChildren") + `</div>` + hl();
+    h += srow("Add new patch releases", "Checked once a day", [toggle(d.autoUpdate, "prefflag", 'data-k="autoUpdate"')]) + hl();
+    h += srow("Switch to them too", "Otherwise the new patch waits in the Version list", [toggle(d.autoSwitch, "prefflag", 'data-k="autoSwitch"')]);
+  }
+  return h + `</div>`;
+}
+function pageLogs(){
+  return header("Logs", "This session's activity. Each service also writes its own log in the logs folder.") +
+    `<div class="panel"><div class="loglines">${S.log.map(l => `<div style="color:${lineColor(l)}">${esc(l)}</div>`).join("")}</div></div>`;
+}
+const OTHER = {
+  new:["New project", "Creates a folder in www with everything set up, then opens it in the browser"],
+  install:["Install", "Versions install side by side. Installing never switches the active one."],
+  databases:["Databases", "MySQL or MariaDB tools and backups"],
+};
+const pageOther = id => header(...OTHER[id]) + `<div class="panel"><div class="placeholder">Not part of this mockup: this page doesn't change with this feature.</div></div>`;
+
+// ------------------------------------------------------------------ render
+const app = document.getElementById("app");
+function render(){
+  COMBOS = {};
+  closePopup(); hideTip();
+  const old = app.querySelector(".scroll"), top = old ? old.scrollTop : 0, samePage = app.dataset.page === S.page;
+  const body = {overview:pageOverview, sites:pageSites, php:pagePhp, tools:pageTools, settings:pageSettings, logs:pageLogs}[S.page];
+  app.innerHTML = sidebar() + `<div class="main"><div class="scroll">${body ? body() : pageOther(S.page)}</div></div>`;
+  app.dataset.page = S.page;
+  if (samePage) app.querySelector(".scroll").scrollTop = top;
+}
+
+// ------------------------------------------------------------------ actions
+const now = () => new Date().toTimeString().slice(0, 8);
+const pushLog = l => { S.log.push(now() + "  " + l); if (S.log.length > 300) S.log.shift(); };
+// Runs like a background job: spinner, log lines one by one, then the final state.
+function job(lines, after){
+  S.busy = true; render();
+  let i = 0;
+  const step = () => {
+    if (i < lines.length) { pushLog(lines[i++]); render(); setTimeout(step, 380); }
+    else { if (after) after(); S.starting.clear(); S.busy = false; render(); }
+  };
+  setTimeout(step, 250);
+}
+// Call after changing what sites/main use: assigns ports, says which pools start and stop.
+function poolChange(before){
+  allocPools();
+  const after = pools(), lines = [];
+  for (const p of after) {
+    const was = before.find(b => b.v === p.v);
+    if (!was) {
+      if (webUp()) { S.starting.add(p.v); lines.push(`PHP ${vnum(p.v)}: started ${siteChildren()} php-cgi processes for ${p.sites.map(n => n + ".test").join(", ")} on ports ${portsText(p)}`); }
+      else lines.push(`PHP ${vnum(p.v)}: will start with the web server, for ${p.sites.map(n => n + ".test").join(", ")}`);
+    } else if (was.sites.join() !== p.sites.join()) lines.push(`PHP ${vnum(p.v)}: now used by ${p.sites.map(n => n + ".test").join(", ")}`);
+  }
+  for (const b of before) if (!after.find(p => p.v === b.v)) lines.push(`PHP ${vnum(b.v)}: pool stopped, no site needs it now`);
+  return lines;
+}
+function setDefaultPhp(v){
+  if (v === S.defaultPhp) return;
+  const before = pools();
+  S.defaultPhp = v;
+  const lines = [`PHP: the main version is now ${v}`];
+  if (webUp()) lines.push(`${webName()} restarted with PHP ${vnum(v)}`);
+  lines.push(...poolChange(before));
+  const kept = S.sites.filter(s => s.php && s.php !== v);
+  if (kept.length) lines.push(`${kept.map(host).join(", ")} keep${kept.length > 1 ? "" : "s"} ${kept.length > 1 ? "their" : "its"} own PHP`);
+  job(lines);
+}
+function setVersion(id, v){
+  const r = svc(id);
+  if (id === "mysql") { if (v === S.defaultMysql) return; S.defaultMysql = v; } else { if (v === r.active) return; r.active = v; }
+  job([`${r.name}: switched to ${v}`, ...(r.status === "running" ? [`${r.name} restarted`] : [])]);
+}
+function chooseProject(name){
+  if (S.project === name) return;
+  const before = pools(), oldMain = mainPhp(), oldMy = mysqlActive();
+  S.project = name;
+  const lines = [name ? `Project: ${name}` : "Project: default versions"];
+  if (mainPhp() !== oldMain && webUp()) lines.push(`${webName()} restarted with PHP ${vnum(mainPhp())}`);
+  if (mysqlActive() !== oldMy && svc("mysql").status === "running") lines.push(`MySQL restarted with ${vnum(mysqlActive())}`);
+  lines.push(...poolChange(before));
+  const kept = S.sites.filter(s => s.php && s.php !== mainPhp());
+  if (kept.length && mainPhp() !== oldMain) lines.push(`${kept.map(host).join(", ")} keep${kept.length > 1 ? "" : "s"} ${kept.length > 1 ? "their" : "its"} own PHP`);
+  job(lines);
+}
+function saveEditor(){
+  const d = S.editing, s = site(d.name);
+  if (envError(d)) return;
+  const before = pools(), oldPhp = s.php, oldEnv = JSON.stringify(s.env);
+  s.php = d.php; s.docroot = d.docroot;
+  s.env = d.env.filter(([k, v]) => k || v).map(([k, v]) => [k, v]);
+  s.versions = {...d.versions};
+  if (s.php) delete s.versions.php;
+  S.editing = null;
+  const lines = [`${s.name}: settings saved`];
+  if (oldPhp !== s.php) lines.push(s.php ? `${host(s)} now runs on PHP ${vnum(s.php)}` : `${host(s)} follows the main PHP (${vnum(mainPhp())}) again`);
+  lines.push(...poolChange(before));
+  if (oldEnv !== JSON.stringify(s.env)) lines.push(`${host(s)}: environment ${s.env.length ? "set (" + s.env.map(e => e[0]).join(", ") + ")" : "cleared"}`);
+  if (webUp()) lines.push(`${webName()} reloaded`);
+  job(lines);
+}
+function startAll(){
+  const lines = [];
+  for (const r of S.services) if (r.installed && r.enabled && r.status !== "running" && r.id !== "apache" && r.id !== "nginx") lines.push(`${r.name} is running on ${r.ports}`);
+  const w = webSvc();
+  const willUp = w && w.enabled;
+  if (willUp && !webUp()) {
+    if (S.web === "nginx") lines.push(`PHP ${vnum(mainPhp())}: started ${mainChildren()} php-cgi processes on ports 10987–${10986 + mainChildren()}`);
+    for (const p of pools()) { S.starting.add(p.v); lines.push(`PHP ${vnum(p.v)}: started ${siteChildren()} php-cgi processes for ${p.sites.map(n => n + ".test").join(", ")} on ports ${portsText(p)}`); }
+    lines.push(`${webName()} is running on 80, 443${S.web === "apache" ? " with PHP " + vnum(mainPhp()) : ""}`);
+  }
+  if (!lines.length) lines.push("Everything that's switched on is already running");
+  for (const r of S.services) if (r.installed && r.enabled && r.id !== "php") r.status = "running";
+  job(lines);
+}
+function stopAll(){
+  const lines = [];
+  if (webUp()) {
+    lines.push(`${webName()} stopped`);
+    if (S.web === "nginx") lines.push(`PHP ${vnum(mainPhp())}: pool stopped`);
+    for (const p of pools()) lines.push(`PHP ${vnum(p.v)}: pool stopped`);
+  }
+  for (const r of S.services) if (r.status === "running" && r.id !== "apache" && r.id !== "nginx") lines.push(r.database ? `${r.name} stopped` : `${r.name} stopped`);
+  if (!lines.length) lines.push("Nothing was running");
+  job(lines, () => { for (const r of S.services) if (r.status) r.status = "stopped"; });
+}
+function toggleService(id){
+  const r = svc(id), up = r.status === "running";
+  if (id === "apache" || id === "nginx") {
+    if (up) {
+      const lines = [`${r.name} stopped`, ...(id === "nginx" ? [`PHP ${vnum(mainPhp())}: pool stopped`] : []), ...pools().map(p => `PHP ${vnum(p.v)}: pool stopped`)];
+      job(lines, () => { r.status = "stopped"; });
+    } else {
+      r.status = "running";
+      for (const p of pools()) S.starting.add(p.v);
+      job([...(id === "nginx" ? [`PHP ${vnum(mainPhp())}: started ${mainChildren()} php-cgi processes on ports 10987–${10986 + mainChildren()}`] : []),
+           ...pools().map(p => `PHP ${vnum(p.v)}: started ${siteChildren()} php-cgi processes for ${p.sites.map(n => n + ".test").join(", ")} on ports ${portsText(p)}`),
+           `${r.name} is running on 80, 443`]);
+    }
+  } else if (up) job([`${r.name} stopped`], () => { r.status = "stopped"; });
+  else job([`Starting ${r.name}`, `${r.name} is running on ${r.ports}`], () => { r.status = "running"; });
+}
+function setWeb(i){
+  const next = ["apache", "nginx", ""][i];
+  if (next === S.web) return;
+  const old = webSvc(), wasUp = webUp();
+  const lines = [];
+  if (old && wasUp) lines.push(`${old.name} stopped`);
+  if (old) { old.status = "stopped"; old.enabled = false; }
+  S.web = next;
+  const nw = webSvc();
+  if (nw) {
+    nw.enabled = true;
+    if (wasUp) {
+      nw.status = "running";
+      if (next === "nginx") lines.push(`PHP ${vnum(mainPhp())}: started ${mainChildren()} php-cgi processes on ports 10987–${10986 + mainChildren()}`);
+      for (const p of pools()) lines.push(`PHP ${vnum(p.v)}: pool keeps running for ${p.sites.map(n => n + ".test").join(", ")} (${portsText(p)})`);
+      lines.push(`${nw.name} is running on 80, 443${next === "apache" ? " with PHP " + vnum(mainPhp()) : ""}`);
+    }
+  } else for (const p of pools()) lines.push(`PHP ${vnum(p.v)}: pool stopped`);
+  lines.unshift(`Web server: ${nw ? nw.name : "none"}`);
+  job(lines);
+}
+
+// ------------------------------------------------------------------ popups and tooltips
+const win = document.getElementById("win");
+let popup = null, popupFor = null, tipEl = null, tipTimer = null, scale = 1;
+function rel(el){
+  const r = el.getBoundingClientRect(), w = win.getBoundingClientRect();
+  return {x:(r.left - w.left) / scale - 1, y:(r.top - w.top) / scale - 1, w:r.width / scale, h:r.height / scale};
+}
+function openPopup(el){
+  const id = el.dataset.id, c = COMBOS[id];
+  if (!c) return;
+  if (popupFor === el) { closePopup(); return; }
+  closePopup();
+  const p = rel(el);
+  popup = document.createElement("div");
+  popup.className = "popup";
+  popup.innerHTML = c.opts.map((o, i) => `<div class="opt${o.sel ? " sel" : ""}" data-a="pick" data-i="${i}">${esc(o.label)}</div>`).join("");
+  popup.style.left = p.x + "px";
+  popup.style.minWidth = p.w + "px";
+  win.appendChild(popup);
+  const below = p.y + p.h + 4, room = 792 - below - 8;
+  if (popup.offsetHeight > room && p.y > room) popup.style.top = (p.y - popup.offsetHeight - 4) + "px";
+  else popup.style.top = below + "px";
+  popup.dataset.id = id;
+  popupFor = el; el.classList.add("open");
+}
+function closePopup(){
+  if (popup) popup.remove();
+  if (popupFor) popupFor.classList.remove("open");
+  popup = null; popupFor = null;
+}
+function hideTip(){ clearTimeout(tipTimer); if (tipEl) tipEl.remove(); tipEl = null; }
+win.addEventListener("mouseover", e => {
+  const t = e.target.closest("[data-tip]");
+  hideTip();
+  if (!t) return;
+  tipTimer = setTimeout(() => {
+    const p = rel(t);
+    tipEl = document.createElement("div");
+    tipEl.className = "tip";
+    tipEl.textContent = t.dataset.tip;
+    win.appendChild(tipEl);
+    let x = p.x, y = p.y + p.h + 6;
+    if (x + tipEl.offsetWidth > 1130) x = 1130 - tipEl.offsetWidth;
+    if (y + tipEl.offsetHeight > 785) y = p.y - tipEl.offsetHeight - 6;
+    tipEl.style.left = x + "px"; tipEl.style.top = y + "px";
+  }, 450);
+});
+win.addEventListener("mouseout", e => { if (e.target.closest("[data-tip]")) hideTip(); });
+
+// ------------------------------------------------------------------ input
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-a]");
+  if (popup && !e.target.closest(".popup") && !(t && t.dataset.a === "combo")) closePopup();
+  if (!t || !t.dataset.a) return;
+  const a = t.dataset.a;
+  switch (a) {
+    case "nav": S.page = t.dataset.p; render(); break;
+    case "combo": openPopup(t); break;
+    case "pick": {
+      const c = COMBOS[popup.dataset.id], o = c.opts[+t.dataset.i];
+      closePopup();
+      if (!o.sel) c.pick(o.val);
+      render(); break;
+    }
+    case "edit": {
+      const s = site(t.dataset.s);
+      S.editing = S.editing && S.editing.name === s.name ? null : {name:s.name, docroot:s.docroot, php:s.php, env:s.env.map(e => [...e]), versions:{...s.versions}};
+      render(); break;
+    }
+    case "save": saveEditor(); break;
+    case "cancel": S.editing = null; render(); break;
+    case "envadd": S.editing.env.push(["", ""]); render(); { const ins = app.querySelectorAll('input[data-env][data-k="0"]'); if (ins.length) ins[ins.length - 1].focus(); } break;
+    case "envdel": S.editing.env.splice(+t.dataset.i, 1); render(); break;
+    case "envhelp": S.envHelp = !S.envHelp; render(); break;
+    case "envquick": S.editing.env.push(["APP_ENV", t.dataset.v]); render(); break;
+    case "project": chooseProject(t.dataset.s || null); break;
+    case "startall": startAll(); break;
+    case "stopall": stopAll(); break;
+    case "reload": job(["Configs regenerated", webUp() ? "Nothing changed, nothing restarted" : "Nothing is running"]); break;
+    case "svc": toggleService(t.dataset.id); break;
+    case "enable": { const r = svc(t.dataset.id); r.enabled = !r.enabled; render(); break; }
+    case "restartpool": { const v = t.dataset.v; S.starting.add(v); job([`PHP ${vnum(v)}: pool restarted (${siteChildren()} processes)`]); break; }
+    case "exttab": S.extTab = +t.dataset.i; render(); break;
+    case "ext": {
+      const v = t.dataset.v, n = t.dataset.n, on = !S.ext[v][n];
+      S.ext[v][n] = on;
+      const isMain = v === mainPhp();
+      if (!isMain) S.starting.add(v);
+      job([`PHP ${vnum(v)}: ${n} ${on ? "on" : "off"}`, isMain ? (webUp() ? `${webName()} restarted` : "Applies when the web server starts") : `PHP ${vnum(v)}: pool restarted (${poolOf(v).sites.map(n => n + ".test").join(", ")})`]);
+      break;
+    }
+    case "web": setWeb(+t.dataset.i); break;
+    case "ssl": S.ssl = !S.ssl; job([`HTTPS ${S.ssl ? "on" : "off"}`, `${webName()} reloaded`]); break;
+    case "lan": S.lan = !S.lan; job([`Other devices on your network: ${S.lan ? "on" : "off"}`, `${webName()} restarted`]); break;
+    case "settab": S.settingsTab = +t.dataset.i; render(); break;
+    case "prefbuild": S.prefDraft.build = +t.dataset.i ? "nts" : "ts"; render(); break;
+    case "prefflag": S.prefDraft[t.dataset.k] = !S.prefDraft[t.dataset.k]; render(); break;
+    case "discard": S.prefDraft = {...S.prefs}; render(); break;
+    case "savesettings": {
+      const before = pools().map(p => p.v), sizeChanged = S.prefDraft.siteChildren !== S.prefs.siteChildren;
+      S.prefs = {...S.prefDraft};
+      const lines = ["Settings saved"];
+      if (sizeChanged) {
+        S.poolBase = {}; allocPools();
+        for (const p of pools()) { if (webUp()) S.starting.add(p.v); lines.push(`PHP ${vnum(p.v)}: pool restarted with ${siteChildren()} processes on ports ${portsText(p)}`); }
+      }
+      if (webUp()) lines.push(`${webName()} reloaded`);
+      job(lines); break;
+    }
+  }
+});
+document.addEventListener("input", e => {
+  const t = e.target;
+  if (t.dataset.env !== undefined && S.editing) {
+    S.editing.env[+t.dataset.env][+t.dataset.k] = t.value;
+    const msg = envError(S.editing);
+    document.getElementById("enverr").textContent = msg;
+    document.getElementById("envhint").innerHTML = envHint(S.editing, site(S.editing.name));
+    const sb = document.getElementById("savebtn");
+    sb.classList.toggle("dis", !!msg); sb.dataset.a = msg ? "" : "save";
+  }
+  if (t.dataset.pref !== undefined) {
+    S.prefDraft[t.dataset.pref] = t.value;
+    const dirty = JSON.stringify(S.prefDraft) !== JSON.stringify(S.prefs);
+    for (const [id, a] of [["savesettings", "savesettings"], ["discard", "discard"]]) {
+      const b = document.getElementById(id);
+      b.classList.toggle("dis", !dirty); b.dataset.a = dirty ? a : "";
+    }
+  }
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape") closePopup(); });
+document.getElementById("shownew").addEventListener("change", e => document.body.classList.toggle("shownew", e.target.checked));
+document.getElementById("reset").addEventListener("click", () => { boot(); });
+
+function fit(){
+  scale = Math.min(1, (innerWidth - 32) / 1144, (innerHeight - 46 - 32) / 794);
+  win.style.transform = `scale(${scale})`;
+  closePopup(); hideTip();
+}
+function boot(){
+  S = initial();
+  allocPools();
+  const erp = site("erp");
+  S.editing = {name:erp.name, docroot:erp.docroot, php:erp.php, env:erp.env.map(e => [...e]), versions:{...erp.versions}};
+  render();
+}
+document.getElementById("tbicon").src = LOGO;
+document.body.classList.toggle("shownew", document.getElementById("shownew").checked);
+addEventListener("resize", fit);
+fit();
+boot();
+</script>
+</body>
+</html>

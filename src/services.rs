@@ -147,10 +147,7 @@ pub fn generic_start<S: Service + ?Sized>(s: &S, app: &App, log: Log) -> Result<
     let table = listening();
     for p in s.ports(app) {
         if let Some(owner) = port_owner(p, &table) {
-            return Err(service_err(format!(
-                "{}: port {p} is already in use by {owner}. Stop that program or change the port in Preferences.",
-                s.name()
-            )));
+            return Err(DsError::PortInUse { sid: s.id().into(), name: s.name().into(), port: p, owner }.into());
         }
     }
     s.prepare(app, &v, log)?;
@@ -255,6 +252,26 @@ fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
+fn record_port(recs: &mut [ProcRec], port: u16) {
+    if let Some(r) = recs.first_mut() {
+        r.port = Some(port);
+    }
+}
+
+/// The port a running single-process service was started on (recorded at start).
+fn started_port<S: Service + ?Sized>(s: &S, app: &App) -> Option<u16> {
+    s.records(app).iter().find(|r| alive(r)).and_then(|r| r.port)
+}
+
+/// The last `max` bytes of a message, cut on a character boundary.
+fn last_bytes(msg: &str, max: usize) -> &str {
+    let mut start = msg.len().saturating_sub(max);
+    while !msg.is_char_boundary(start) {
+        start += 1;
+    }
+    &msg[start..]
+}
+
 fn check(out: Result<crate::util::CmdOut>, what: &str) -> Result<()> {
     let out = out?;
     if out.ok() {
@@ -322,6 +339,8 @@ fn web_ports(app: &App) -> Vec<u16> {
     if app.settings.bool("ssl") {
         p.push(app.settings.port("https"));
     }
+    // Plus each site's own network port ("port" in usr/sites.json).
+    p.extend(app.sites().into_iter().filter_map(|s| s.port));
     p
 }
 
@@ -398,7 +417,16 @@ pub fn php_children(app: &App) -> u16 {
     u16::try_from(app.settings.u64("php.children", 10).clamp(4, 64)).unwrap_or(10)
 }
 
+/// The main pool's ports. While it runs they come from its process records (so a changed
+/// `php.children` can't make the configs point at ports with no process behind them);
+/// otherwise from the planned base and the current size.
 pub fn php_pool_ports(app: &App) -> Vec<u16> {
+    let recorded: Vec<u16> = Php.records(app).iter().filter(|r| alive(r)).filter_map(|r| r.port).collect();
+    if !recorded.is_empty() {
+        let mut p = recorded;
+        p.sort_unstable();
+        return p;
+    }
     let base = app
         .state
         .value("php_port_base")
@@ -407,6 +435,320 @@ pub fn php_pool_ports(app: &App) -> Vec<u16> {
         .filter(|b| *b != 0)
         .unwrap_or_else(|| app.settings.port("php"));
     (0..php_children(app)).filter_map(|i| base.checked_add(i)).collect()
+}
+
+// ------------------------------------------------------------------ extra PHP pools
+// A site can pin its own PHP ("php" in usr/sites.json). Every pinned version that differs from
+// the main PHP runs as its own pool of php-cgi processes on a block of ports after the main
+// pool. Records live under procs key "php:<version>", port blocks under state "php_pools".
+
+/// Processes per extra pool (`php.site_children`, 1-32, default 4).
+pub fn php_site_children(app: &App) -> u16 {
+    u16::try_from(app.settings.u64("php.site_children", 4).clamp(1, 32)).unwrap_or(4)
+}
+
+/// "php-7.4.33-ts" -> "php_7_4_33_ts": the pool's name in Apache and Nginx configs.
+pub fn pool_slug(version: &str) -> String {
+    let s: String = version.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("php_{}", s.trim_start_matches("php_"))
+}
+
+fn pool_key(version: &str) -> String {
+    format!("php:{version}")
+}
+
+/// One extra PHP version in use: its version, the sites on it, and its ports.
+#[derive(Clone, Debug)]
+pub struct ExtraPool {
+    pub version: Version,
+    pub slug: String,
+    pub sites: Vec<String>,
+    pub ports: Vec<u16>,
+}
+
+/// Sites pinned to a PHP version that isn't installed (they run on the main PHP).
+pub fn missing_pins(app: &App, sites: &[crate::sites::Site]) -> Vec<(String, String)> {
+    let installed: Vec<String> = app.versions("php").into_iter().map(|v| v.name).collect();
+    sites.iter().filter_map(|s| s.php.clone().filter(|p| !installed.contains(p)).map(|p| (s.host.clone(), p))).collect()
+}
+
+/// The extra pools the sites need right now: one per distinct pinned, installed version that
+/// isn't the main PHP. Empty when no web server is chosen.
+pub fn extra_pools(app: &App, sites: &[crate::sites::Site]) -> Vec<ExtraPool> {
+    if app.web().is_none() {
+        return vec![];
+    }
+    let main = app.active("php").map(|v| v.name);
+    let all = app.versions("php");
+    let mut out: Vec<ExtraPool> = vec![];
+    for s in sites {
+        let Some(pin) = s.php.as_deref() else { continue };
+        if Some(pin) == main.as_deref() {
+            continue;
+        }
+        let Some(v) = all.iter().find(|v| v.name == pin) else { continue };
+        match out.iter_mut().find(|p| p.version.name == pin) {
+            Some(p) => p.sites.push(s.host.clone()),
+            None => out.push(ExtraPool { version: v.clone(), slug: pool_slug(pin), sites: vec![s.host.clone()], ports: vec![] }),
+        }
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.version.key()));
+    // Two folder names can give the same config name ("php-8.3.1-nts", "php-8.3.1.nts").
+    let mut seen: Vec<String> = vec![];
+    for p in &mut out {
+        let mut n = 2;
+        while seen.contains(&p.slug) {
+            p.slug = format!("{}_{n}", pool_slug(&p.version.name));
+            n += 1;
+        }
+        seen.push(p.slug.clone());
+        p.ports = extra_pool_ports(app, &p.version.name);
+    }
+    out
+}
+
+fn pool_blocks(app: &App) -> serde_json::Map<String, serde_json::Value> {
+    match app.state.value("php_pools") {
+        serde_json::Value::Object(o) => o,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// A pool's ports: from its records while it runs, else its planned block.
+pub fn extra_pool_ports(app: &App, version: &str) -> Vec<u16> {
+    let recorded: Vec<u16> = app.state.procs(&pool_key(version)).iter().filter(|r| alive(r)).filter_map(|r| r.port).collect();
+    if !recorded.is_empty() {
+        let mut p = recorded;
+        p.sort_unstable();
+        return p;
+    }
+    let Some(base) = pool_blocks(app).get(version).and_then(serde_json::Value::as_u64).and_then(|b| u16::try_from(b).ok()) else {
+        return vec![];
+    };
+    (0..php_site_children(app)).filter_map(|i| base.checked_add(i)).collect()
+}
+
+pub fn extra_pool_running(app: &App, version: &str) -> bool {
+    app.state.procs(&pool_key(version)).iter().any(alive)
+}
+
+/// Versions that have pool records (running or not).
+pub fn recorded_pools(app: &App) -> Vec<String> {
+    match app.state.value("procs") {
+        serde_json::Value::Object(o) => o.keys().filter_map(|k| k.strip_prefix("php:").map(str::to_string)).collect(),
+        _ => vec![],
+    }
+}
+
+/// Give every needed pool a stable block of ports before configs are generated: running pools
+/// keep theirs, new ones get the lowest free block after the main pool. Blocks of pools that
+/// are no longer needed and not running are freed.
+pub fn php_plan_pools(app: &App, needed: &[String]) -> Result<()> {
+    let mut blocks = pool_blocks(app);
+    let size = php_site_children(app);
+    let main = php_pool_ports(app);
+    let start = main.iter().max().map_or_else(|| app.settings.port("php").saturating_add(php_children(app)), |m| m.saturating_add(1));
+    blocks.retain(|v, _| needed.contains(v) || extra_pool_running(app, v));
+    let table = listening();
+    for v in needed {
+        if extra_pool_running(app, v) {
+            let ports = extra_pool_ports(app, v);
+            if let Some(b) = ports.first() {
+                blocks.insert(v.clone(), json!(b));
+            }
+            continue;
+        }
+        let taken: Vec<(u16, u16)> = blocks
+            .iter()
+            .filter(|(k, _)| *k != v)
+            .filter_map(|(k, b)| {
+                let b = u16::try_from(b.as_u64()?).ok()?;
+                let n = if extra_pool_running(app, k) { u16::try_from(extra_pool_ports(app, k).len()).unwrap_or(size) } else { size };
+                Some((b, b.saturating_add(n)))
+            })
+            .collect();
+        let clashes = |base: u16| {
+            let end = base.saturating_add(size);
+            taken.iter().any(|(b, e)| base < *e && *b < end) || (base..end).any(|p| table.contains_key(&p) || main.contains(&p))
+        };
+        // A pool that was stopped (a restart) goes back to its own block when that is still
+        // free, so the running web server's config stays right.
+        let kept = blocks.get(v).and_then(serde_json::Value::as_u64).and_then(|b| u16::try_from(b).ok()).filter(|b| *b >= start && !clashes(*b));
+        let mut base = kept.unwrap_or(start);
+        while clashes(base) {
+            if base.saturating_add(size) == u16::MAX {
+                return Err(service_err("No free ports left for another PHP pool."));
+            }
+            base = base.saturating_add(1);
+        }
+        blocks.insert(v.clone(), json!(base));
+    }
+    app.state.put("php_pools", serde_json::Value::Object(blocks))
+}
+
+/// Start one extra pool on its planned block.
+pub fn start_extra_pool(app: &App, pool: &ExtraPool, log: Log) -> Result<()> {
+    if extra_pool_running(app, &pool.version.name) {
+        return Ok(());
+    }
+    if pool.ports.is_empty() {
+        return Err(service_err(format!("PHP {}: no ports planned for its pool.", pool.version.number())));
+    }
+    let table = listening();
+    for p in &pool.ports {
+        if let Some(owner) = port_owner(*p, &table) {
+            return Err(service_err(format!("PHP {}: port {p} is already in use by {owner}.", pool.version.number())));
+        }
+    }
+    let v = &pool.version;
+    let env = full_env(&Php, app, v);
+    let n = pool.ports.len();
+    let launch = |i: usize, port: u16| -> Result<ProcRec> {
+        let mut r = spawn(&php_command(app, v, port), &v.path, env.as_ref(), &pool_log(app, &v.name, i, n))?;
+        r.port = Some(port);
+        Ok(r)
+    };
+    let kill_all = |recs: &[ProcRec]| {
+        for r in recs {
+            kill_tree(r.pid, Duration::from_secs(5));
+        }
+    };
+    // The first process alone, until it answers: a PHP build that never ran here sets up
+    // shared state (OPcache) on its first start, and processes started at the same instant
+    // were seen to die silently while racing for it.
+    let mut recs = vec![launch(0, pool.ports[0])?];
+    let first = Instant::now();
+    while first.elapsed() < Duration::from_secs(10) && alive(&recs[0]) && !port_open(pool.ports[0]) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    for (i, port) in pool.ports.iter().enumerate().skip(1) {
+        match launch(i, *port) {
+            Ok(r) => recs.push(r),
+            Err(e) => {
+                kill_all(&recs);
+                return Err(e);
+            }
+        }
+    }
+    app.state.set_procs(&pool_key(&v.name), &recs)?;
+    let start = Instant::now();
+    let mut retried = vec![false; n];
+    while start.elapsed() < Duration::from_secs(15) {
+        if let Some(i) = recs.iter().position(|r| !alive(r)) {
+            // One more try for a member that died while starting; a second death is real.
+            if !retried[i] {
+                retried[i] = true;
+                match launch(i, pool.ports[i]) {
+                    Ok(r) => {
+                        recs[i] = r;
+                        app.state.set_procs(&pool_key(&v.name), &recs)?;
+                        continue;
+                    }
+                    Err(e) => {
+                        kill_all(&recs);
+                        app.state.set_procs(&pool_key(&v.name), &[])?;
+                        return Err(e);
+                    }
+                }
+            }
+            kill_all(&recs);
+            app.state.set_procs(&pool_key(&v.name), &[])?;
+            return Err(service_err(format!(
+                "PHP {} exited during startup. Last log lines:\n{}",
+                v.number(),
+                tail(&pool_log(app, &v.name, i, n), 20)
+            )));
+        }
+        if pool.ports.iter().all(|p| port_open(*p)) {
+            log(&format!(
+                "PHP {}: started {n} php-cgi processes for {} on ports {}",
+                v.number(),
+                pool.sites.join(", "),
+                port_range(&pool.ports)
+            ));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    kill_all(&recs);
+    app.state.set_procs(&pool_key(&v.name), &[])?;
+    Err(service_err(format!("PHP {} did not become ready within 15s.", v.number())))
+}
+
+/// Stop one extra pool (php-cgi has no clean shutdown; it holds no data).
+pub fn stop_extra_pool(app: &App, version: &str, log: Log) -> Result<()> {
+    let key = pool_key(version);
+    let recs: Vec<ProcRec> = app.state.procs(&key).into_iter().filter(alive).collect();
+    for r in &recs {
+        kill_tree(r.pid, Duration::from_secs(5));
+    }
+    app.state.set_procs(&key, &[])?;
+    if !recs.is_empty() {
+        log(&format!("PHP {}: pool stopped", crate::util::parse_version(version).unwrap_or_else(|| version.to_string())));
+    }
+    Ok(())
+}
+
+fn pool_log(app: &App, version: &str, i: usize, n: usize) -> PathBuf {
+    let base = format!("php-{}", version.trim_start_matches("php-"));
+    if n <= 1 {
+        app.paths.logs.join(format!("{base}.log"))
+    } else {
+        app.paths.logs.join(format!("{base}-{i}.log"))
+    }
+}
+
+/// "10997–11000", or a single port.
+pub fn port_range(ports: &[u16]) -> String {
+    match (ports.first(), ports.last()) {
+        (Some(a), Some(b)) if a != b => format!("{a}–{b}"),
+        (Some(a), _) => a.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Restart dead members of the extra pools (the main pool is healed by `php_heal`).
+fn heal_extra_pools(app: &App, log: Log) -> Result<usize> {
+    let mut fixed = 0;
+    for version in recorded_pools(app) {
+        let key = pool_key(&version);
+        let mut recs = app.state.procs(&key);
+        if !recs.iter().any(alive) {
+            continue;
+        }
+        let Some(v) = app.versions("php").into_iter().find(|v| v.name == version) else { continue };
+        let env = full_env(&Php, app, &v);
+        let n = recs.len();
+        let mut here = 0;
+        let mut failed = None;
+        for (i, rec) in recs.iter_mut().enumerate() {
+            if !alive(rec) {
+                if let Some(port) = rec.port {
+                    match spawn(&php_command(app, &v, port), &v.path, env.as_ref(), &pool_log(app, &version, i, n)) {
+                        Ok(mut new) => {
+                            new.port = Some(port);
+                            *rec = new;
+                            here += 1;
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if here > 0 {
+            // Saved even when a later spawn failed: an unrecorded process would hold its port.
+            app.state.set_procs(&key, &recs)?;
+            log(&format!("PHP {}: restarted {here} pool process(es)", v.number()));
+            fixed += here;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+    }
+    Ok(fixed)
 }
 
 /// Pick the pool's base port before configs are generated.
@@ -432,23 +774,41 @@ fn php_command(app: &App, v: &Version, port: u16) -> Vec<String> {
     vec![fwd(&v.exe), "-b".into(), format!("127.0.0.1:{port}"), "-c".into(), fwd(ini)]
 }
 
-/// Restart pool members that died. Called periodically by the GUI.
+/// Restart pool members that died, in the main pool and every extra pool. Called
+/// periodically by the GUI. A pool with no live member at all is left alone: its records may
+/// be from before a reboot, and starting PHP on its own would surprise the user.
 pub fn php_heal(app: &App, log: Log) -> Result<usize> {
+    let extra = heal_extra_pools(app, log).unwrap_or_else(|e| {
+        log(&format!("PHP: couldn't restart a pool process: {e:#}"));
+        0
+    });
+    Ok(extra + heal_main_pool(app, log)?)
+}
+
+fn heal_main_pool(app: &App, log: Log) -> Result<usize> {
     let mut recs = Php.records(app);
-    if recs.is_empty() || !recs.iter().any(alive) {
+    if !recs.iter().any(alive) {
         return Ok(0);
     }
     let Some(v) = Php.version(app) else { return Ok(0) };
     let env = full_env(&Php, app, &v);
     let n = recs.len();
     let mut fixed = 0;
+    let mut failed = None;
     for (i, rec) in recs.iter_mut().enumerate() {
         if !alive(rec) {
             if let Some(port) = rec.port {
-                let mut new = spawn(&php_command(app, &v, port), &v.path, env.as_ref(), &Php.log_path(app, i, n))?;
-                new.port = Some(port);
-                *rec = new;
-                fixed += 1;
+                match spawn(&php_command(app, &v, port), &v.path, env.as_ref(), &Php.log_path(app, i, n)) {
+                    Ok(mut new) => {
+                        new.port = Some(port);
+                        *rec = new;
+                        fixed += 1;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -456,7 +816,10 @@ pub fn php_heal(app: &App, log: Log) -> Result<usize> {
         app.state.set_procs("php", &recs)?;
         log(&format!("PHP: restarted {fixed} pool process(es)"));
     }
-    Ok(fixed)
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(fixed),
+    }
 }
 
 impl Service for Php {
@@ -524,8 +887,7 @@ pub fn mysql_missing_runtime(v: &Version) -> Option<String> {
     if !IS_WIN || mysql_is_mariadb(v) || v.key() >= vec![5, 7] {
         return None;
     }
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let present = PathBuf::from(root).join("System32").join("msvcr100.dll").exists();
+    let present = crate::winutil::system_dir().join("msvcr100.dll").exists();
     (!present).then(|| format!("{} needs the Visual C++ 2010 runtime (x64). Install it from {VC2010_URL}", v.name))
 }
 
@@ -580,7 +942,9 @@ impl Service for MySql {
             return Ok(());
         }
         log(&format!("Initializing {} {} data folder (first run, can take a minute)…", self.name(), v.series()));
-        fs::create_dir_all(dd.parent().unwrap())?;
+        if let Some(parent) = dd.parent() {
+            fs::create_dir_all(parent)?;
+        }
         if !mysql_is_mariadb(v) && v.key() < vec![5, 7] {
             // MySQL 5.6 and older have no --initialize; the zip ships a ready data folder.
             let template = v.path.join("data");
@@ -603,22 +967,33 @@ impl Service for MySql {
         if !out.ok() {
             let _ = fs::remove_dir_all(&dd);
             let msg = out.message();
-            return Err(service_err(format!("{} initialization failed:\n{}", self.name(), &msg[msg.len().saturating_sub(3000)..])));
+            return Err(service_err(format!("{} initialization failed:\n{}", self.name(), last_bytes(&msg, 3000))));
         }
         if !app.secrets.str("mysql_root_password").is_empty() {
             log("New data folder: root password is empty again.");
             app.secrets.set("mysql_root_password", json!(""))?;
-            app.generate(log)?;
+            app.generate_locked(log)?; // runs inside start: the operation lock is held
         }
         Ok(())
     }
     fn commands(&self, app: &App, v: &Version) -> Vec<Vec<String>> {
         vec![vec![fwd(&v.exe), format!("--defaults-file={}", Self::ini(app).display()), "--console".into()]]
     }
+    fn annotate(&self, app: &App, recs: &mut [ProcRec]) {
+        record_port(recs, self.ports(app)[0]);
+    }
+    /// Shuts down on the port MySQL was started with: after a port change in Settings the
+    /// regenerated client.cnf already names the new one.
     fn clean_stop(&self, app: &App, v: &Version) -> Result<bool> {
+        let port = started_port(self, app).unwrap_or_else(|| self.ports(app)[0]);
         let c = command(
             mysql_bin(v, &["mysqladmin", "mariadb-admin"]),
-            [format!("--defaults-extra-file={}", mysql_client_cnf(app).display()), "shutdown".into()],
+            [
+                format!("--defaults-extra-file={}", mysql_client_cnf(app).display()),
+                "--host=127.0.0.1".into(),
+                format!("--port={port}"),
+                "shutdown".into(),
+            ],
         );
         Ok(run(c, secs(30))?.ok())
     }
@@ -683,7 +1058,7 @@ impl Service for Postgres {
         let v = self.version(app).ok_or_else(|| service_err("PostgreSQL is not installed. Add it on the Install page."))?;
         let port = self.ports(app)[0];
         if let Some(owner) = port_owner(port, &listening()) {
-            return Err(service_err(format!("PostgreSQL: port {port} is already in use by {owner}.")));
+            return Err(DsError::PortInUse { sid: self.id().into(), name: self.name().into(), port, owner }.into());
         }
         self.prepare(app, &v, log)?;
         let dd = pg_data_dir(app, &v);
@@ -700,8 +1075,15 @@ impl Service for Postgres {
                 tail(&self.log_path(app, 0, 1), 10)
             )));
         }
-        let pid: u32 = fs::read_to_string(dd.join("postmaster.pid"))?.lines().next().unwrap_or("0").trim().parse().unwrap_or(0);
-        app.state.set_procs(self.id(), &[record(pid)])?;
+        let pid: u32 = fs::read_to_string(dd.join("postmaster.pid"))?
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .filter(|p| *p != 0)
+            .ok_or_else(|| service_err("PostgreSQL started, but its postmaster.pid couldn't be read; stop it with pg_ctl."))?;
+        let mut rec = record(pid);
+        rec.port = Some(port);
+        app.state.set_procs(self.id(), &[rec])?;
         log(&format!("PostgreSQL {} started on port {port}", v.number()));
         Ok(())
     }
@@ -758,12 +1140,16 @@ impl Service for Redis {
         // Windows builds of Redis don't understand C:/ paths.
         vec![vec![fwd(&v.exe), "redis.conf".into()]]
     }
+    fn annotate(&self, app: &App, recs: &mut [ProcRec]) {
+        record_port(recs, self.ports(app)[0]);
+    }
     fn clean_stop(&self, app: &App, v: &Version) -> Result<bool> {
         let cli = v.path.join(exe("redis-cli"));
         if !cli.exists() {
             return Ok(false);
         }
-        let _ = run(command(cli, ["-p".to_string(), self.ports(app)[0].to_string(), "shutdown".into()]), secs(15));
+        let port = started_port(self, app).unwrap_or_else(|| self.ports(app)[0]);
+        let _ = run(command(cli, ["-h".to_string(), "127.0.0.1".into(), "-p".into(), port.to_string(), "shutdown".into()]), secs(15));
         Ok(true)
     }
 }

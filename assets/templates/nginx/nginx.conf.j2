@@ -14,7 +14,7 @@ http {
     sendfile off;
     keepalive_timeout 65;
     server_names_hash_bucket_size 128;
-    client_max_body_size {{ php.upload_max_filesize }};
+    client_max_body_size {{ nginx_body_size }};
 
     client_body_temp_path "{{ tmp }}/nginx/client_body";
     proxy_temp_path "{{ tmp }}/nginx/proxy";
@@ -32,6 +32,15 @@ http {
         server 127.0.0.1:{{ port }};
 {% endfor %}
     }
+{% for pool in php_pools %}
+
+    # An extra PHP version that a site uses ("php" in usr/sites.json).
+    upstream {{ pool.slug }} {
+{% for port in pool.ports %}
+        server 127.0.0.1:{{ port }};
+{% endfor %}
+    }
+{% endfor %}
 
     include "{{ etc }}/nginx/sites.conf";
     include "{{ usr }}/nginx/*.conf";

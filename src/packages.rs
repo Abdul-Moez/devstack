@@ -63,8 +63,18 @@ fn client() -> &'static Client {
     })
 }
 
+/// Small requests (pages, JSON, checksum lists) give up after a minute; a stalled server must
+/// never hang Start all or the background ticker.
+const SMALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Whole downloads, from connecting until the last byte.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 fn get(url: &str, referer: Option<&str>) -> Result<reqwest::blocking::Response> {
-    let mut req = client().get(url);
+    get_with(url, referer, SMALL_TIMEOUT)
+}
+
+fn get_with(url: &str, referer: Option<&str>, timeout: Duration) -> Result<reqwest::blocking::Response> {
+    let mut req = client().get(url).timeout(timeout);
     if let Some(r) = referer {
         req = req.header("Referer", r);
     }
@@ -90,10 +100,12 @@ pub fn download(url: &str, dest: &Path, referer: Option<&str>, progress: &mut dy
     if !url.starts_with("https://") {
         return Err(package_err(format!("Refusing to download over plain HTTP: {url}")));
     }
-    fs::create_dir_all(dest.parent().unwrap())?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let part = dest.with_extension("part");
     let result = (|| -> Result<()> {
-        let mut r = get(url, referer)?;
+        let mut r = get_with(url, referer, DOWNLOAD_TIMEOUT)?;
         let total = r.content_length().unwrap_or(0);
         let mut f = fs::File::create(&part)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -501,7 +513,7 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 /// walk up from the last patch devstack knew about until a number doesn't exist.
 fn mysql_newest(series: &str, from: u64) -> Result<Resolved> {
     let file = |p: u64| format!("mysql-{series}.{p}-winx64.zip");
-    let exists = |url: &str| client().head(url).send().is_ok_and(|r| r.status().is_success());
+    let exists = |url: &str| client().head(url).timeout(SMALL_TIMEOUT).send().is_ok_and(|r| r.status().is_success());
     let current = |p: u64| format!("https://cdn.mysql.com/Downloads/MySQL-{series}/{}", file(p));
     let (mut newest, mut misses) = (None, 0);
     for p in from..from + 40 {
@@ -533,7 +545,7 @@ fn mysql_newest(series: &str, from: u64) -> Result<Resolved> {
 /// The first URL that answers a HEAD request with success.
 fn first_available(urls: &[&str]) -> Option<String> {
     urls.iter()
-        .find(|u| client().head(**u).send().is_ok_and(|r| r.status().is_success()))
+        .find(|u| client().head(**u).timeout(SMALL_TIMEOUT).send().is_ok_and(|r| r.status().is_success()))
         .map(|u| (*u).to_string())
 }
 
@@ -808,6 +820,79 @@ fn find_dir(root: &Path, names: &[String], depth: usize) -> Option<PathBuf> {
     None
 }
 
+/// What the Install page says about a download's checksum, judged from its source (without
+/// looking anything up).
+pub fn checksum_note(p: &Package) -> &'static str {
+    if checksum_expected(p) {
+        return "Checksum verified";
+    }
+    const YES: &str = "Checksum verified";
+    const NO: &str = "No published checksum; downloaded over HTTPS";
+    let src = &p.source;
+    match src.get("type").and_then(Value::as_str).unwrap_or("") {
+        "php" => {
+            let series = src.get("series").and_then(Value::as_str).unwrap_or("");
+            if version_key(series) >= vec![7, 4] { YES } else { NO }
+        }
+        "python" | "mariadb" | "node" | "composer" | "go" | "mongodb" => YES,
+        "github" => "Checksum verified when GitHub publishes one",
+        "phpmyadmin" if !p.id.contains('6') => YES,
+        "url" if src.get("sha256").is_some() => YES,
+        _ => NO,
+    }
+}
+
+/// Sources that always publish a checksum. If one of them hands back none (changed metadata,
+/// a tampered answer), the install stops instead of going ahead unverified, so "Checksum
+/// verified" on the Install page stays true.
+pub fn checksum_expected(p: &Package) -> bool {
+    let src = &p.source;
+    match src.get("type").and_then(Value::as_str).unwrap_or("") {
+        "php" => version_key(src.get("series").and_then(Value::as_str).unwrap_or("")) >= vec![7, 4],
+        "python" | "mariadb" | "node" | "composer" | "go" | "mongodb" => true,
+        "phpmyadmin" => !p.id.contains('6'),
+        "url" => src.get("sha256").is_some(),
+        _ => false,
+    }
+}
+
+/// The installer's Recommended set, also offered by the window on a first run.
+pub const USUAL_SET: &[&str] = &["php-8.4", "apache", "mysql-8.4", "mailpit", "composer", "phpmyadmin"];
+
+/// Install several packages, enable the services they belong to and pick the web server
+/// (the installer's `ds setup` and the window's "Install the usual set"). Returns the ids that
+/// failed; the others stay installed.
+pub fn install_set(app: &App, ids: &[impl AsRef<str>], log: Log) -> Result<Vec<String>> {
+    let mut failed = vec![];
+    let mut tools = vec![];
+    for id in ids.iter().map(AsRef::as_ref).filter(|i| !i.trim().is_empty()) {
+        log(&format!("\n=== {id}"));
+        match find(app, id).and_then(|p| {
+            install(app, &p, log)?;
+            Ok(p.tool)
+        }) {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                log(&format!("FAILED: {e:#}"));
+                failed.push(id.to_string());
+            }
+        }
+    }
+    for s in app.services() {
+        if tools.iter().any(|t| t == s.tool()) && !matches!(s.id(), "apache" | "nginx" | "php") {
+            s.set_enabled(app, true)?;
+        }
+    }
+    let has = |t: &str| tools.iter().any(|x| x == t);
+    if has("nginx") && !has("apache") {
+        app.settings.set("web_server", json!("nginx"))?;
+    } else if has("apache") {
+        app.settings.set("web_server", json!("apache"))?;
+    }
+    app.generate(log)?;
+    Ok(failed)
+}
+
 /// Keep the version that was active before an install. Without a saved choice, the active
 /// version is simply the newest one, so installing a newer PHP or MySQL would silently
 /// switch to it (for MySQL that means a different, empty data folder).
@@ -829,9 +914,19 @@ pub fn install(app: &App, item: &Package, log: Log) -> Result<PathBuf> {
     }
     let dest_root = app.versions_root(&item.tool);
     let target = dest_root.join(&r.folder);
+    // An empty folder is what a failed install can leave behind: not "installed".
+    if target.is_dir() && fs::read_dir(&target).is_ok_and(|mut d| d.next().is_none()) {
+        let _ = fs::remove_dir(&target);
+    }
     if target.exists() {
         log(&format!("{} is already installed.", r.folder));
         return Ok(target);
+    }
+    if checksum_expected(item) && r.sha256.is_none() && r.sha512.is_none() {
+        return Err(package_err(format!(
+            "{} came without the checksum its source normally publishes, so it wasn't downloaded. Try again later.",
+            item.label
+        )));
     }
     let before = app.default_version(&item.tool);
     let mut name = r.filename.clone().unwrap_or_else(|| url_file(&r.url));
@@ -841,7 +936,10 @@ pub fn install(app: &App, item: &Package, log: Log) -> Result<PathBuf> {
     if !safe_file_name(&name) {
         return Err(package_err(format!("Refusing to download to an unsafe file name: {name:?}")));
     }
-    let file = app.paths.tmp.join("downloads").join(&name);
+    // A folder per package: two installs running at once (composer and composer-lts both
+    // download "composer.phar") must not share a file.
+    let slot: String = item.id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    let file = app.paths.tmp.join("downloads").join(if slot.is_empty() { "package".to_string() } else { slot }).join(&name);
     log(&format!("Downloading {}", r.url));
     let mut last = u64::MAX;
     let referer = item.source.get("page").and_then(Value::as_str);
