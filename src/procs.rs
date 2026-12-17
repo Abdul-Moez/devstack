@@ -173,12 +173,18 @@ pub fn kill_tree(pid: u32, timeout: Duration) {
     // Remember start times so a PID reused while we wait isn't mistaken for our process.
     let recs: Vec<ProcRec> = tree
         .iter()
-        .map(|p| ProcRec { pid: p.as_u32(), ctime: sys.process(*p).map_or(0, sysinfo::Process::start_time), ..Default::default() })
+        .map(|p| ProcRec {
+            pid: p.as_u32(),
+            ctime: sys.process(*p).map_or(0, sysinfo::Process::start_time),
+            ..Default::default()
+        })
         .collect();
     if !wait_exit(&recs, timeout) {
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
         for r in &recs {
-            if let Some(proc_) = sys.process(Pid::from_u32(r.pid)).filter(|p| r.ctime == 0 || p.start_time().abs_diff(r.ctime) <= 2) {
+            if let Some(proc_) =
+                sys.process(Pid::from_u32(r.pid)).filter(|p| r.ctime == 0 || p.start_time().abs_diff(r.ctime) <= 2)
+            {
                 proc_.kill();
             }
         }
@@ -232,7 +238,8 @@ pub fn port_owner(port: u16, table: &HashMap<u16, u32>) -> Option<String> {
             return Some("another program".into());
         }
         let name = process_name(pid).unwrap_or_else(|| "unknown program".into());
-        let hint = if pid == 4 { " (Windows HTTP service: usually IIS / 'World Wide Web Publishing Service')" } else { "" };
+        let hint =
+            if pid == 4 { " (Windows HTTP service: usually IIS / 'World Wide Web Publishing Service')" } else { "" };
         return Some(format!("{name} (PID {pid}){hint}"));
     }
     if port_open(port) {

@@ -11,15 +11,12 @@ if (isset($_GET['phpinfo'])) {
 
 $www = '{{ www | php }}';
 $template = '{{ hostname_template | php }}';
-$https = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
-$scheme = $https ? 'https' : 'http';
-$sites = [];
-foreach (scandir($www) ?: [] as $d) {
-    if ($d[0] === '.' || !is_dir("$www/$d")) continue;
-    $label = trim(preg_replace('/[^a-z0-9-]+/', '-', strtolower($d)), '-');
-    if ($label === '') continue;
-    $sites[] = ['name' => $d, 'host' => str_replace('{name}', $label, $template)];
-}
+// The same discovery snapshot as the generated virtual hosts, including overrides.
+$sites = [
+{% for site in sites %}
+    ['name' => '{{ site.name | php }}', 'host' => '{{ site.host | php }}', 'url' => '{{ site.url | php }}'],
+{% endfor %}
+];
 $pma = {{ 'true' if phpmyadmin_dir else 'false' }};
 function e($s) { return htmlspecialchars($s, ENT_QUOTES); }
 ?><!doctype html>
@@ -66,7 +63,7 @@ function e($s) { return htmlspecialchars($s, ENT_QUOTES); }
   <ul>
     <?php if (!$sites): ?><li class="empty">No projects yet. Create a folder in <?= e($www) ?> or use Quick app.</li><?php endif; ?>
     <?php foreach ($sites as $s): ?>
-      <li><a href="<?= e("$scheme://{$s['host']}") ?>"><?= e($s['host']) ?></a><span><?= e("$www/{$s['name']}") ?></span></li>
+      <li><a href="<?= e($s['url']) ?>"><?= e($s['host']) ?></a><span><?= e("$www/{$s['name']}") ?></span></li>
     <?php endforeach; ?>
   </ul>
 </main>

@@ -25,20 +25,26 @@ pub fn start(app: &App, site: &Site, log: Log) -> Result<String> {
     let v = app.active("ngrok").ok_or_else(|| service_err("ngrok is not installed. Add it on the Install page."))?;
     let token = app.secrets.str("ngrok_authtoken");
     if token.is_empty() {
-        return Err(service_err("Add your ngrok authtoken first: Settings > Backups and sharing (free at dashboard.ngrok.com)."));
+        return Err(service_err("Add your ngrok authtoken first: Settings > Backups (free at dashboard.ngrok.com)."));
     }
     stop(app, log)?;
     let port = app.settings.port("http");
-    let cmd = vec![fwd(&v.exe), "http".into(), port.to_string(), format!("--host-header={}", site.host),
-                   "--log".into(), "stdout".into()];
+    let cmd = vec![
+        fwd(&v.exe),
+        "http".into(),
+        port.to_string(),
+        format!("--host-header={}", site.host),
+        "--log".into(),
+        "stdout".into(),
+    ];
     // The token goes in the environment, not on the command line, where any program on the
     // machine could read it from the process list.
     let env = env_with(&HashMap::from([("NGROK_AUTHTOKEN".to_string(), token)]));
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).no_proxy().build()?;
     let mut rec = spawn(&cmd, &v.path, Some(&env), &app.paths.logs.join("ngrok.log"))?;
     rec.site = Some(site.name.clone());
-    app.state.set_procs(SID, std::slice::from_ref(&rec))?;
+    app.state.set_procs(SID, std::slice::from_ref(&rec)).inspect_err(|_| kill_tree(rec.pid, Duration::from_secs(5)))?;
     let start = Instant::now();
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).no_proxy().build()?;
     while start.elapsed() < Duration::from_secs(20) {
         if !alive(&rec) {
             app.state.set_procs(SID, &[])?;
@@ -46,11 +52,17 @@ pub fn start(app: &App, site: &Site, log: Log) -> Result<String> {
         }
         if let Ok(resp) = client.get("http://127.0.0.1:4040/api/tunnels").send() {
             if let Ok(json) = resp.json::<Value>() {
-                let urls: Vec<String> = json["tunnels"].as_array().into_iter().flatten()
-                    .filter_map(|t| t["public_url"].as_str().map(str::to_string)).collect();
+                let urls: Vec<String> = json["tunnels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["public_url"].as_str().map(str::to_string))
+                    .collect();
                 if let Some(url) = urls.iter().find(|u| u.starts_with("https")).or(urls.first()) {
                     rec.url = Some(url.clone());
-                    app.state.set_procs(SID, std::slice::from_ref(&rec))?;
+                    app.state
+                        .set_procs(SID, std::slice::from_ref(&rec))
+                        .inspect_err(|_| kill_tree(rec.pid, Duration::from_secs(5)))?;
                     log(&format!("Sharing {} at {url}", site.host));
                     return Ok(url.clone());
                 }

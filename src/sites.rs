@@ -11,7 +11,7 @@
 //! `"docroot": "another_folder"` picks another folder inside the project ("." = the project
 //! folder itself).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::core::{App, PROJECT_TOOLS};
-use crate::util::{safe_file_name, write_if_changed};
+use crate::util::{safe_file_name, write_if_changed, write_lock};
 
 #[derive(Clone, Debug)]
 pub struct Site {
@@ -34,6 +34,8 @@ pub struct Site {
     pub docroot_rel: Option<String>,
     pub aliases: Vec<String>,
     pub ssl: bool,
+    /// Port of the name-based web server, independent of the optional LAN port.
+    pub web_port: u16,
     pub cert: String,
     pub key: String,
     /// Local port of an app server the web server forwards requests to.
@@ -67,7 +69,13 @@ pub struct SiteSettings {
 
 impl SiteSettings {
     pub fn of(site: &Site) -> Self {
-        SiteSettings { docroot: site.docroot_rel.clone(), versions: site.versions.clone(), php: site.php.clone(), env: site.env.clone(), port: site.port }
+        SiteSettings {
+            docroot: site.docroot_rel.clone(),
+            versions: site.versions.clone(),
+            php: site.php.clone(),
+            env: site.env.clone(),
+            port: site.port,
+        }
     }
 }
 
@@ -80,8 +88,15 @@ pub struct Skipped {
 
 /// Environment names devstack or the browser set; a site can't change them.
 const RESERVED_ENV: &[&str] = &[
-    "PHPRC", "PHP_INI_SCAN_DIR", "PHP_FCGI_CHILDREN", "PHP_FCGI_MAX_REQUESTS", "SCRIPT_FILENAME", "SCRIPT_NAME",
-    "DOCUMENT_ROOT", "REMOTE_ADDR", "PATH",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "PHP_FCGI_CHILDREN",
+    "PHP_FCGI_MAX_REQUESTS",
+    "SCRIPT_FILENAME",
+    "SCRIPT_NAME",
+    "DOCUMENT_ROOT",
+    "REMOTE_ADDR",
+    "PATH",
 ];
 
 /// Why a list of environment values can't be used, or None. The values end up inside quoted
@@ -125,16 +140,26 @@ pub fn proxy_port(v: Option<&Value>) -> Option<u16> {
     u16::try_from(n).ok().filter(|p| *p != 0)
 }
 
+pub fn web_url(host: &str, ssl: bool, port: u16) -> String {
+    let (scheme, default) = if ssl { ("https", 443) } else { ("http", 80) };
+    if port == default {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
 impl Site {
     pub fn url(&self) -> String {
-        format!("{}://{}", if self.ssl { "https" } else { "http" }, self.host)
+        web_url(&self.host, self.ssl, self.web_port)
     }
 
     /// What the project is built with, judged from its files.
     pub fn stack(&self) -> Vec<&'static str> {
         let has = |f: &str| self.path.join(f).exists();
         let mut out = vec![];
-        if has("composer.json") || has("index.php") || has("artisan") || has("wp-config.php") || has("public/index.php") {
+        if has("composer.json") || has("index.php") || has("artisan") || has("wp-config.php") || has("public/index.php")
+        {
             out.push("PHP");
         }
         if has("package.json") {
@@ -163,7 +188,9 @@ pub fn clean_docroot(rel: &str) -> Option<String> {
                 && part != "."
                 && part != ".."
                 && !part.ends_with(' ')
-                && !part.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | ':' | '*' | '?' | '$' | ';' | '{' | '}'))
+                && !part.chars().any(|c| {
+                    c.is_control() || matches!(c, '"' | '<' | '>' | '|' | ':' | '*' | '?' | '$' | ';' | '{' | '}')
+                })
         });
     ok.then(|| rel.to_string())
 }
@@ -221,25 +248,38 @@ pub fn docroot_candidates(project: &Path, limit: usize) -> Vec<String> {
 
 /// Set the folder inside a project that the web server serves (`None` = automatic).
 pub fn set_docroot(app: &App, name: &str, rel: Option<&str>) -> Result<()> {
-    let rel = match rel.map(str::trim).filter(|r| !r.is_empty()) {
+    let rel = checked_docroot(app, name, rel)?;
+    update_override(app, name, |e| set_field(e, "docroot", rel.map(Value::String)))
+}
+
+fn checked_docroot(app: &App, name: &str, rel: Option<&str>) -> Result<Option<String>> {
+    Ok(match rel.map(str::trim).filter(|r| !r.is_empty()) {
         None => None,
         Some(r) => {
-            let clean = clean_docroot(r).ok_or_else(|| anyhow!("The web folder has to be a folder inside the project (no drive letters or \"..\")."))?;
-            let site = app.sites().into_iter().find(|s| s.name == name).ok_or_else(|| anyhow!("No project called {name} in www."))?;
+            let clean = clean_docroot(r).ok_or_else(|| {
+                anyhow!("The web folder has to be a folder inside the project (no drive letters or \"..\").")
+            })?;
+            let site = app
+                .sites()
+                .into_iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| anyhow!("No project called {name} in www."))?;
             if !join_rel(&site.path, &clean).is_dir() {
                 return Err(anyhow!("{name} has no folder called {clean}."));
             }
             Some(clean)
         }
-    };
-    update_override(app, name, |e| match &rel {
-        Some(r) => {
-            e.insert("docroot".into(), json!(r));
-        }
-        None => {
-            e.remove("docroot");
-        }
     })
+}
+
+type Entry = serde_json::Map<String, Value>;
+
+fn set_field(entry: &mut Entry, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        entry.insert(key.into(), value);
+    } else {
+        entry.remove(key);
+    }
 }
 
 /// Versions from a usr/sites.json entry: only known tools and plain folder names.
@@ -248,7 +288,9 @@ fn parse_versions(v: Option<&Value>) -> BTreeMap<String, String> {
         .map(|o| {
             o.iter()
                 .filter(|(tool, _)| PROJECT_TOOLS.contains(&tool.as_str()))
-                .filter_map(|(tool, name)| name.as_str().filter(|n| safe_file_name(n)).map(|n| (tool.clone(), n.to_string())))
+                .filter_map(|(tool, name)| {
+                    name.as_str().filter(|n| safe_file_name(n)).map(|n| (tool.clone(), n.to_string()))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -257,40 +299,107 @@ fn parse_versions(v: Option<&Value>) -> BTreeMap<String, String> {
 /// Change one site's entry in usr/sites.json, keeping everything else in the file. An entry
 /// left empty is removed.
 pub fn update_override(app: &App, name: &str, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<()> {
-    let path = app.paths().usr.join("sites.json");
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let mut all: Value = if text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&text).map_err(|e| anyhow!("usr/sites.json isn't valid JSON ({e}); fix it first."))?
-    };
+    let path = app.paths.usr.join("sites.json");
+    let _file = write_lock(&path)?;
+    edit_file(&path, name, change)
+}
+
+fn edit_file(path: &Path, name: &str, change: impl FnOnce(&mut Entry)) -> Result<()> {
+    let text = edited_json(path, name, change)?;
+    write_if_changed(path, &text)?;
+    Ok(())
+}
+
+fn edited_json(path: &Path, name: &str, change: impl FnOnce(&mut Entry)) -> Result<String> {
+    let mut all = crate::settings::read_object(path)?;
     let obj = all.as_object_mut().ok_or_else(|| anyhow!("usr/sites.json should contain a JSON object."))?;
     let entry = obj.entry(name.to_string()).or_insert_with(|| json!({}));
     if !entry.is_object() {
-        *entry = json!({});
+        return Err(anyhow!("The entry for {name} in usr/sites.json must be an object. Fix it before saving."));
     }
     change(entry.as_object_mut().expect("just made it an object"));
     if entry.as_object().is_some_and(serde_json::Map::is_empty) {
         obj.remove(name);
     }
-    write_if_changed(&path, &(serde_json::to_string_pretty(&all)? + "\n"))?;
-    Ok(())
+    Ok(serde_json::to_string_pretty(&all)? + "\n")
 }
 
 /// Save a project's versions (an empty map makes it use the defaults again).
 pub fn set_versions(app: &App, name: &str, versions: &BTreeMap<String, String>) -> Result<()> {
+    check_versions(versions)?;
+    update_override(app, name, |e| set_field(e, "versions", (!versions.is_empty()).then(|| json!(versions))))
+}
+
+fn check_versions(versions: &BTreeMap<String, String>) -> Result<()> {
     for (tool, v) in versions {
         if !PROJECT_TOOLS.contains(&tool.as_str()) || !safe_file_name(v) {
             return Err(anyhow!("{tool} = {v} isn't a version devstack can use."));
         }
     }
-    update_override(app, name, |e| {
-        if versions.is_empty() {
-            e.remove("versions");
-        } else {
-            e.insert("versions".into(), json!(versions));
+    Ok(())
+}
+
+/// Validate the complete edit against the current file before replacing it once.
+/// Keep unrelated fields (aliases, proxy, custom host, etc.) and other sites intact.
+pub(crate) fn save_settings(
+    app: &App,
+    name: &str,
+    set: &SiteSettings,
+    expected: Option<&SiteSettings>,
+    apply: impl Fn() -> Result<()>,
+) -> Result<Site> {
+    let path = app.paths.usr.join("sites.json");
+    let _file = write_lock(&path)?;
+    let before =
+        app.sites().into_iter().find(|s| s.name == name).ok_or_else(|| anyhow!("No site called {name} in www."))?;
+    if expected.is_some_and(|old| *old != SiteSettings::of(&before)) {
+        return Err(anyhow!("{name} was changed elsewhere. Reload its settings before saving."));
+    }
+    let docroot = checked_docroot(app, name, set.docroot.as_deref())?;
+    let mut versions = set.versions.clone();
+    if let Some(php) = &set.php {
+        check_php(app, php)?;
+        versions.remove("php");
+    }
+    check_versions(&versions)?;
+    if app.project().as_deref() == Some(name) {
+        for (tool, v) in &versions {
+            if !app.versions(tool).iter().any(|x| &x.name == v) {
+                return Err(anyhow!("{name} uses {v}, which isn't installed."));
+            }
         }
-    })
+    }
+    if let Some(msg) = env_problem(&set.env).or_else(|| set.port.and_then(|p| port_problem(app, name, p))) {
+        return Err(anyhow!(msg));
+    }
+    let original = fs::read_to_string(&path)?;
+    let edited = edited_json(&path, name, |entry| {
+        set_field(entry, "docroot", docroot.map(Value::String));
+        set_field(entry, "versions", (!versions.is_empty()).then(|| json!(versions)));
+        set_field(entry, "php", set.php.clone().map(Value::String));
+        set_field(entry, "env", env_value(&set.env));
+        set_field(entry, "port", set.port.map(Value::from));
+    })?;
+    if fs::read_to_string(&path)? != original {
+        return Err(anyhow!("{} changed during the edit. Retry after reloading.", path.display()));
+    }
+    let changed = write_if_changed(&path, &edited)?;
+    if let Err(error) = apply() {
+        if changed {
+            let rollback = (|| -> Result<()> {
+                if fs::read_to_string(&path)? != edited {
+                    return Err(anyhow!("{} changed again, preserving that edit", path.display()));
+                }
+                write_if_changed(&path, &original)?;
+                apply()
+            })();
+            if let Err(recovery) = rollback {
+                return Err(anyhow!("Could not apply {name}: {error:#}. Recovery also failed: {recovery:#}"));
+            }
+        }
+        return Err(error);
+    }
+    Ok(before)
 }
 
 pub const DEFAULT_TEMPLATE: &str = "{name}.test";
@@ -342,7 +451,9 @@ pub fn valid_host(h: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     h.len() <= 253
         && RE
-            .get_or_init(|| Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$").unwrap())
+            .get_or_init(|| {
+                Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$").unwrap()
+            })
             .is_match(h)
 }
 
@@ -361,13 +472,60 @@ pub fn skipped(app: &App) -> Vec<Skipped> {
 fn parse_env(v: Option<&Value>) -> Vec<(String, String)> {
     let env: Vec<(String, String)> = v
         .and_then(Value::as_object)
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect())
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
+                .collect()
+        })
         .unwrap_or_default();
     if env_problem(&env).is_some() {
         vec![]
     } else {
         env
     }
+}
+
+/// Claim all names or none. A rejected folder must not reserve its other aliases.
+fn claim_hosts(
+    claimed: &mut HashMap<String, String>,
+    name: &str,
+    host: &str,
+    aliases: &mut Vec<String>,
+) -> Result<(), Skipped> {
+    let mut names = std::collections::HashSet::from([host.to_owned()]);
+    aliases.retain(|alias| names.insert(alias.clone()));
+    for n in std::iter::once(host).chain(aliases.iter().map(String::as_str)) {
+        if let Some(owner) = claimed.get(n) {
+            return Err(Skipped {
+                folder: name.into(),
+                reason: format!("{n} is already used by {owner}. Choose a different host or alias in usr/sites.json."),
+            });
+        }
+    }
+    claimed.extend(names.into_iter().map(|n| (n, name.into())));
+    Ok(())
+}
+
+#[test]
+fn normalized_hosts_and_aliases_are_unique() {
+    let mut taken = HashMap::new();
+    let host = |s| host_for(s, DEFAULT_TEMPLATE);
+    let mut aliases = vec!["shop.test".into(), "shop.test".into()];
+    claim_hosts(&mut taken, "my-blog", &host("my-blog"), &mut aliases).unwrap();
+    assert_eq!(aliases, ["shop.test"]);
+    let conflict = claim_hosts(&mut taken, "my_blog", &host("my_blog"), &mut vec![]).unwrap_err();
+    assert!(conflict.reason.contains("my-blog.test"));
+    assert!(claim_hosts(&mut taken, "shop", "shop.test", &mut vec![]).is_err());
+    assert!(claim_hosts(&mut taken, "new", "new.test", &mut vec!["shop.test".into()]).is_err());
+    assert!(!taken.contains_key("new.test"));
+}
+
+#[test]
+fn only_nonstandard_ports_appear_in_site_links() {
+    assert_eq!(web_url("shop.test", true, 443), "https://shop.test");
+    assert_eq!(web_url("shop.test", false, 80), "http://shop.test");
+    assert_eq!(web_url("shop.test", true, 8443), "https://shop.test:8443");
+    assert_eq!(web_url("shop.test", false, 8080), "http://shop.test:8080");
 }
 
 pub fn discover_all(app: &App) -> (Vec<Site>, Vec<Skipped>) {
@@ -378,19 +536,17 @@ pub fn discover_all(app: &App) -> (Vec<Site>, Vec<Skipped>) {
     let template = app.hostname_template();
     let ssl_default = app.settings.bool("ssl");
     let overrides_file = paths.usr.join("sites.json");
-    let overrides = match fs::read_to_string(&overrides_file) {
-        Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                skipped.push(Skipped {
-                    folder: "usr/sites.json".into(),
-                    reason: format!("isn't valid JSON (line {}), so every site override is ignored until it is fixed", e.line()),
-                });
-                Value::Null
-            }
-        },
-        _ => Value::Null,
+    let overrides = match crate::settings::read_object(&overrides_file) {
+        Ok(v) => v,
+        Err(e) => {
+            skipped.push(Skipped {
+                folder: "usr/sites.json".into(),
+                reason: format!("{e:#}. Overrides ignored until fixed."),
+            });
+            Value::Null
+        }
     };
+    let mut claimed = HashMap::<String, String>::new();
     let www_bad = unsafe_in_config(&crate::util::fwd(&www));
     let reserved = reserved_ports(app);
     let mut dirs: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).collect();
@@ -405,41 +561,71 @@ pub fn discover_all(app: &App) -> (Vec<Site>, Vec<Skipped>) {
         if o.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
             continue;
         }
-        let host = o.get("host").and_then(Value::as_str).map(str::to_lowercase).unwrap_or_else(|| host_for(&name, &template));
+        let host =
+            o.get("host").and_then(Value::as_str).map(str::to_lowercase).unwrap_or_else(|| host_for(&name, &template));
         if !valid_host(&host) {
             skipped.push(Skipped { folder: name, reason: format!("“{host}” isn't a valid host name") });
             continue;
         }
         let path = d.path();
         if www_bad || unsafe_in_config(&name) {
-            skipped.push(Skipped { folder: name, reason: "its path holds a character web servers can't take (\" $ ; { or })".into() });
+            skipped.push(Skipped {
+                folder: name,
+                reason: "its path holds a character web servers can't take (\" $ ; { or })".into(),
+            });
             continue;
         }
         // An override that isn't a folder inside the project (or doesn't exist) is ignored.
-        let docroot_rel = o.get("docroot").and_then(Value::as_str).and_then(clean_docroot).filter(|rel| join_rel(&path, rel).is_dir());
+        let docroot_rel = o
+            .get("docroot")
+            .and_then(Value::as_str)
+            .and_then(clean_docroot)
+            .filter(|rel| join_rel(&path, rel).is_dir());
         let docroot = match &docroot_rel {
             Some(rel) => join_rel(&path, rel),
             None if path.join("public").is_dir() => path.join("public"),
             None => path.clone(),
         };
-        let aliases = o
+        let mut aliases: Vec<String> = o
             .get("aliases")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_lowercase)).filter(|x| valid_host(x)).collect())
             .unwrap_or_default();
+        if let Err(conflict) = claim_hosts(&mut claimed, &name, &host, &mut aliases) {
+            skipped.push(conflict);
+            continue;
+        }
         let ssl = o.get("ssl").and_then(Value::as_bool).unwrap_or(ssl_default) && ssl_default;
         let proxy = proxy_port(o.get("proxy"));
         let versions = parse_versions(o.get("versions"));
         let (php, env) = if proxy.is_some() {
             (None, vec![])
         } else {
-            (o.get("php").and_then(Value::as_str).filter(|n| safe_file_name(n)).map(str::to_string), parse_env(o.get("env")))
+            (
+                o.get("php").and_then(Value::as_str).filter(|n| safe_file_name(n)).map(str::to_string),
+                parse_env(o.get("env")),
+            )
         };
         // A network port: a plain number, not one devstack's own services use, and not one
         // an earlier site already has (the first site keeps it).
-        let port = proxy_port(o.get("port")).filter(|p| !reserved.contains(p) && !sites.iter().any(|s: &Site| s.port == Some(*p)));
+        let port = proxy_port(o.get("port"))
+            .filter(|p| !reserved.contains(p) && !sites.iter().any(|s: &Site| s.port == Some(*p)));
         sites.push(Site {
-            name, host, path, docroot, docroot_rel, aliases, ssl, cert: String::new(), key: String::new(), proxy, versions, php, env, port,
+            name,
+            host,
+            path,
+            docroot,
+            docroot_rel,
+            aliases,
+            ssl,
+            web_port: app.settings.port(if ssl { "https" } else { "http" }),
+            cert: String::new(),
+            key: String::new(),
+            proxy,
+            versions,
+            php,
+            env,
+            port,
         });
     }
     (sites, skipped)
@@ -447,7 +633,12 @@ pub fn discover_all(app: &App) -> (Vec<Site>, Vec<Skipped>) {
 
 /// Ports devstack's own services are set to (a site can't take one as its network port).
 pub fn reserved_ports(app: &App) -> Vec<u16> {
-    let mut out: Vec<u16> = app.settings.get("ports").as_object().map(|o| o.keys().map(|k| app.settings.port(k)).collect()).unwrap_or_default();
+    let mut out: Vec<u16> = app
+        .settings
+        .get("ports")
+        .as_object()
+        .map(|o| o.keys().map(|k| app.settings.port(k)).collect())
+        .unwrap_or_default();
     out.retain(|p| *p != 0);
     out
 }
@@ -466,7 +657,9 @@ pub fn port_problem(app: &App, name: &str, port: u16) -> Option<String> {
     // A hand-written addition that already opens the port: two "Listen" lines for one port
     // keep Apache from starting.
     if let Some(file) = listens_in_usr_apache(app, port) {
-        return Some(format!("usr/apache/{file} already opens port {port}. Delete that file first, then set the port here."));
+        return Some(format!(
+            "usr/apache/{file} already opens port {port}. Delete that file first, then set the port here."
+        ));
     }
     None
 }
@@ -512,18 +705,20 @@ pub fn set_port(app: &App, name: &str, port: Option<u16>) -> Result<()> {
 /// Pin a site to a PHP version (`None` = follow the main PHP).
 pub fn set_php(app: &App, name: &str, php: Option<&str>) -> Result<()> {
     if let Some(v) = php {
-        if !safe_file_name(v) || !app.versions("php").iter().any(|x| x.name == v) {
-            return Err(anyhow!("{v} isn't an installed PHP version."));
-        }
+        check_php(app, v)?;
     }
-    update_override(app, name, |e| match php {
-        Some(v) => {
-            e.insert("php".into(), json!(v));
-        }
-        None => {
-            e.remove("php");
-        }
-    })
+    update_override(app, name, |e| set_field(e, "php", php.map(|v| json!(v))))
+}
+
+fn check_php(app: &App, v: &str) -> Result<()> {
+    if !safe_file_name(v) || !app.versions("php").iter().any(|x| x.name == v) {
+        return Err(anyhow!("{v} isn't an installed PHP version."));
+    }
+    Ok(())
+}
+
+fn env_value(env: &[(String, String)]) -> Option<Value> {
+    (!env.is_empty()).then(|| Value::Object(env.iter().map(|(k, v)| (k.clone(), json!(v))).collect()))
 }
 
 /// Set a site's environment values (empty = none).
@@ -531,14 +726,7 @@ pub fn set_env(app: &App, name: &str, env: &[(String, String)]) -> Result<()> {
     if let Some(p) = env_problem(env) {
         return Err(anyhow!(p));
     }
-    update_override(app, name, |e| {
-        if env.is_empty() {
-            e.remove("env");
-        } else {
-            let map: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-            e.insert("env".into(), Value::Object(map));
-        }
-    })
+    update_override(app, name, |e| set_field(e, "env", env_value(env)))
 }
 
 /// `.env.<name>` files in a project (file names only, never their contents), without `.env`

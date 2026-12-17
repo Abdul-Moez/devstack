@@ -1,6 +1,15 @@
 //! Windows integration: UAC elevation, user PATH, autostart, junctions, showing/hiding the
 //! window, single instance, opening things. Every Win32 call in the project lives here.
 
+#[cfg(windows)]
+mod protection;
+#[cfg(windows)]
+pub(crate) use protection::{dpapi, hidden_input};
+mod credential_store;
+mod private_files;
+pub(crate) use credential_store::vault;
+pub(crate) use private_files::restrict;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -76,7 +85,8 @@ pub fn system_dir() -> PathBuf {
 pub fn keep_std_handles_private() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
-    let handles = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
+    let handles =
+        [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
     for h in handles {
         if !h.is_null() {
             // SAFETY: `h` is one of this process's own standard handles, checked non-null;
@@ -98,7 +108,9 @@ pub fn keep_std_handles_private() {}
 pub fn run_elevated(args: &[String]) -> Result<i32> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NO_CONSOLE, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NO_CONSOLE, SHELLEXECUTEINFOW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let verb = wide("runas");
@@ -136,13 +148,23 @@ pub fn run_elevated(args: &[String]) -> Result<i32> {
 // ------------------------------------------------------------------ environment / registry
 #[cfg(windows)]
 pub fn broadcast_env_change() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
     let env = wide("Environment");
     let mut result: usize = 0;
     // SAFETY: `env` is a NUL-terminated buffer that outlives the call (the timeout bounds it);
     // `result` is a valid place for the reply.
     unsafe {
-        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, env.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, &mut result);
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5000,
+            &mut result,
+        );
     }
 }
 
@@ -302,17 +324,16 @@ pub fn is_admin() -> bool {
 
 // ------------------------------------------------------------------ junctions
 pub fn is_link(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
-        || {
-            #[cfg(windows)]
-            {
-                junction::exists(p).unwrap_or(false)
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false) || {
+        #[cfg(windows)]
+        {
+            junction::exists(p).unwrap_or(false)
         }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
 }
 
 /// Directory junction on Windows (no admin needed), symlink elsewhere.
@@ -346,8 +367,8 @@ pub fn remove_link(link: &Path) -> Result<()> {
 #[cfg(windows)]
 pub fn show_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetWindowLongPtrW, IsIconic, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE,
+        SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
     if hwnd == 0 {
         return; // the window handle wasn't found at startup
@@ -377,8 +398,8 @@ pub fn show_window(hwnd: isize) {
 #[cfg(windows)]
 pub fn hide_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
     if hwnd == 0 {
         return;
@@ -409,7 +430,12 @@ pub fn repaint_window(hwnd: isize) {
     // SAFETY: null rectangle and region mean "the whole window"; the handle is checked by
     // Windows. RedrawWindow may be called from any thread.
     unsafe {
-        RedrawWindow(hwnd as windows_sys::Win32::Foundation::HWND, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_INTERNALPAINT);
+        RedrawWindow(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_INTERNALPAINT,
+        );
     }
 }
 
@@ -419,7 +445,12 @@ pub fn repaint_window(_hwnd: isize) {}
 /// One entry of `popup_menu`.
 pub enum PopupItem {
     /// `id` is what `popup_menu` returns when it's chosen (0 for entries that can't be).
-    Item { label: String, id: u32, checked: bool, enabled: bool },
+    Item {
+        label: String,
+        id: u32,
+        checked: bool,
+        enabled: bool,
+    },
     Sub(String, Vec<PopupItem>),
     Sep,
 }
@@ -433,9 +464,9 @@ pub enum PopupItem {
 pub fn popup_menu(items: &[PopupItem]) -> Option<u32> {
     use windows_sys::Win32::Foundation::{HWND, POINT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu,
-        HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+        TrackPopupMenu, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     /// # Safety
     /// Must run on the thread that shows the menu; the returned menu belongs to the caller,
@@ -447,7 +478,8 @@ pub fn popup_menu(items: &[PopupItem]) -> Option<u32> {
         for item in items {
             match item {
                 PopupItem::Item { label, id, checked, enabled } => {
-                    let flags = MF_STRING | if *checked { MF_CHECKED } else { 0 } | if *enabled { 0 } else { MF_GRAYED };
+                    let flags =
+                        MF_STRING | if *checked { MF_CHECKED } else { 0 } | if *enabled { 0 } else { MF_GRAYED };
                     // "&" would underline the next letter; these labels are plain text
                     let text = wide(&label.replace('&', "&&"));
                     // SAFETY: see above; `text` lives until the call returns.
@@ -478,8 +510,18 @@ pub fn popup_menu(items: &[PopupItem]) -> Option<u32> {
             if o.get() == 0 {
                 let class = wide("STATIC");
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOOLWINDOW, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 0, 0,
-                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+                    WS_EX_TOOLWINDOW,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
                 );
                 o.set(hwnd as isize);
             }
@@ -506,7 +548,9 @@ pub fn popup_menu(_items: &[PopupItem]) -> Option<u32> {
 #[cfg(windows)]
 pub fn menu_open() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+    };
     // SAFETY: GUITHREADINFO is plain data (all-zero is valid) with cbSize set as required;
     // Windows fills it in place.
     unsafe {
@@ -530,9 +574,9 @@ pub fn hide_window(_hwnd: isize) {}
 /// its window to the front).
 #[cfg(windows)]
 pub fn single_instance(root: &Path) -> bool {
+    use sha1::Digest;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use sha1::Digest;
     let hash = crate::util::hex(&sha1::Sha1::digest(root.display().to_string().to_lowercase().as_bytes()));
     let name = wide(&format!("Local\\devstack-{}", &hash[..12]));
     // SAFETY: `name` is NUL-terminated and outlives the call; null security attributes mean
@@ -617,8 +661,13 @@ pub fn open_console(script: &Path, cwd: &Path, env: &std::collections::HashMap<S
         const CREATE_NEW_CONSOLE: u32 = 0x10;
         // Started as the script itself, not as `cmd /k <path>`: Rust then quotes the path for
         // cmd.exe, so an `&` in a folder name can't be read as a second command.
-        Command::new(script).current_dir(cwd).env_clear().envs(env)
-            .creation_flags(CREATE_NEW_CONSOLE).spawn().context("couldn't open a console")?;
+        Command::new(script)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .context("couldn't open a console")?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -672,7 +721,12 @@ pub fn open_terminal(cwd: &Path, env: &std::collections::HashMap<String, String>
     #[cfg(not(windows))]
     {
         let _ = kind;
-        Command::new("x-terminal-emulator").current_dir(cwd).env_clear().envs(env).spawn().context("couldn't open a terminal")?;
+        Command::new("x-terminal-emulator")
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env)
+            .spawn()
+            .context("couldn't open a terminal")?;
     }
     Ok(())
 }

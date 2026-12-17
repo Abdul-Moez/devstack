@@ -22,17 +22,65 @@ use crate::versions::Version;
 
 pub const APACHE_MODULES: &[&str] = &[
     // MPM/unixd only exist on Linux builds (used by tests); Windows has them built in.
-    "mpm_prefork", "unixd",
-    "access_compat", "actions", "alias", "allowmethods", "auth_basic", "authn_core", "authn_file",
-    "authz_core", "authz_groupfile", "authz_host", "authz_user", "autoindex", "deflate", "dir", "env",
-    "expires", "filter", "headers", "include", "lbmethod_byrequests", "log_config", "mime",
-    "negotiation", "proxy", "proxy_balancer", "proxy_fcgi", "proxy_http", "proxy_wstunnel", "rewrite",
-    "setenvif", "slotmem_shm", "socache_shmcb", "ssl", "vhost_alias",
+    "mpm_prefork",
+    "unixd",
+    "access_compat",
+    "actions",
+    "alias",
+    "allowmethods",
+    "auth_basic",
+    "authn_core",
+    "authn_file",
+    "authz_core",
+    "authz_groupfile",
+    "authz_host",
+    "authz_user",
+    "autoindex",
+    "deflate",
+    "dir",
+    "env",
+    "expires",
+    "filter",
+    "headers",
+    "include",
+    "lbmethod_byrequests",
+    "log_config",
+    "mime",
+    "negotiation",
+    "proxy",
+    "proxy_balancer",
+    "proxy_fcgi",
+    "proxy_http",
+    "proxy_wstunnel",
+    "rewrite",
+    "setenvif",
+    "slotmem_shm",
+    "socache_shmcb",
+    "ssl",
+    "vhost_alias",
 ];
 
 pub const DEFAULT_EXTENSIONS: &[&str] = &[
-    "bz2", "curl", "exif", "fileinfo", "gd", "gettext", "intl", "mbstring", "mysqli", "openssl",
-    "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "pgsql", "soap", "sockets", "sodium", "sqlite3", "xsl", "zip",
+    "bz2",
+    "curl",
+    "exif",
+    "fileinfo",
+    "gd",
+    "gettext",
+    "intl",
+    "mbstring",
+    "mysqli",
+    "openssl",
+    "pdo_mysql",
+    "pdo_pgsql",
+    "pdo_sqlite",
+    "pgsql",
+    "soap",
+    "sockets",
+    "sodium",
+    "sqlite3",
+    "xsl",
+    "zip",
 ];
 
 const ZEND_EXTENSIONS: &[&str] = &["opcache", "xdebug"];
@@ -103,7 +151,7 @@ fn php_extension_lines(app: &App, v: &Version) -> (Vec<String>, Vec<String>) {
     (exts, zend)
 }
 
-fn environment(app: &App) -> Environment<'static> {
+fn environment(usr: PathBuf) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
@@ -112,17 +160,34 @@ fn environment(app: &App) -> Environment<'static> {
     env.set_auto_escape_callback(|_| AutoEscape::None);
     // {{ x | php }}: safe inside a single-quoted PHP string (a path with an apostrophe, …).
     env.add_filter("php", |v: String| v.replace('\\', "\\\\").replace('\'', "\\'"));
-    let usr = app.paths.usr.join("templates");
     env.set_loader(move |name| {
         let p = usr.join(name);
         if p.is_file() {
-            return fs::read_to_string(&p)
-                .map(Some)
-                .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{}: {e}", p.display())));
+            return fs::read_to_string(&p).map(Some).map_err(|e| {
+                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{}: {e}", p.display()))
+            });
         }
         Ok(assets::template(name).map(str::to_string))
     });
     env
+}
+
+#[test]
+fn dashboard_uses_the_same_urls_as_the_site_list() {
+    let env = environment(PathBuf::from("assets/templates"));
+    let sites = [
+        json!({"name":"o'brien", "host":"shop.test", "url":crate::sites::web_url("shop.test", true, 8443)}),
+        json!({"name":"docs", "host":"docs.test", "url":crate::sites::web_url("docs.test", false, 8080)}),
+    ];
+    let page = env
+        .get_template("dashboard/index.php.j2")
+        .unwrap()
+        .render(json!({
+            "sites": sites, "www":"www", "hostname_template":"{name}.test", "phpmyadmin_dir":"", "mailpit_ui":8025,
+        }))
+        .unwrap();
+    assert!(page.contains("https://shop.test:8443") && page.contains("http://docs.test:8080"));
+    assert!(page.contains(r"o\'brien") && page.contains("e($s['url'])"));
 }
 
 /// Ports for the templates, always as numbers: a hand-edited settings.json can't put text
@@ -155,10 +220,11 @@ fn one_line(v: Value) -> Value {
 /// (`client_max_body_size`), where anything else could add config text.
 pub fn valid_size(s: &str) -> bool {
     let s = s.trim();
-    s == "-1" || (!s.is_empty() && s.len() <= 12 && {
-        let digits = s.trim_end_matches(['K', 'M', 'G', 'k', 'm', 'g']);
-        !digits.is_empty() && digits.len() + 1 >= s.len() && digits.chars().all(|c| c.is_ascii_digit())
-    })
+    s == "-1"
+        || (!s.is_empty() && s.len() <= 12 && {
+            let digits = s.trim_end_matches(['K', 'M', 'G', 'k', 'm', 'g']);
+            !digits.is_empty() && digits.len() + 1 >= s.len() && digits.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 /// The php settings for the templates: one line each, sizes checked (an invalid size falls
@@ -176,7 +242,9 @@ fn php_settings(app: &App) -> Value {
         let secs = app.settings.u64("php.max_execution_time", 300);
         o.insert("max_execution_time".into(), json!(secs));
         let tz = o.get("timezone").and_then(Value::as_str).unwrap_or("UTC").to_string();
-        let tz_ok = !tz.is_empty() && tz.len() <= 64 && tz.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'));
+        let tz_ok = !tz.is_empty()
+            && tz.len() <= 64
+            && tz.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'));
         o.insert("timezone".into(), json!(if tz_ok { tz } else { "UTC".to_string() }));
     }
     php
@@ -200,7 +268,11 @@ fn php_version_context(app: &App, v: &Version) -> Value {
 fn computer_name() -> String {
     let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default().to_lowercase();
     let plain = !name.is_empty() && name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if plain { name } else { String::new() }
+    if plain {
+        name
+    } else {
+        String::new()
+    }
 }
 
 fn pma_secret(app: &App) -> Result<String> {
@@ -221,13 +293,21 @@ pub fn context(app: &App, sites: &[Site]) -> Result<Value> {
     let (exts, zend) = php.as_ref().map(|v| php_extension_lines(app, v)).unwrap_or_default();
     let module = php_apache_module(app, php.as_ref());
     let apache_modules: Vec<&str> = match app.active("apache") {
-        Some(v) => APACHE_MODULES.iter().copied().filter(|m| v.path.join("modules").join(format!("mod_{m}.so")).exists()).collect(),
+        Some(v) => APACHE_MODULES
+            .iter()
+            .copied()
+            .filter(|m| v.path.join("modules").join(format!("mod_{m}.so")).exists())
+            .collect(),
         None => vec![],
     };
     let cacert = p.ssl.join("cacert.pem");
     let pools = crate::services::extra_pools(app, sites);
     let pool_of = |s: &Site| -> String {
-        s.php.as_deref().and_then(|pin| pools.iter().find(|p| p.version.name == pin)).map(|p| p.slug.clone()).unwrap_or_default()
+        s.php
+            .as_deref()
+            .and_then(|pin| pools.iter().find(|p| p.version.name == pin))
+            .map(|p| p.slug.clone())
+            .unwrap_or_default()
     };
     Ok(json!({
         "root": fwd(&p.root), "www": fwd(&p.www), "etc": fwd(&p.etc), "logs": fwd(&p.logs),
@@ -242,7 +322,7 @@ pub fn context(app: &App, sites: &[Site]) -> Result<Value> {
         "localhost_cert": fwd(p.ssl.join("sites").join("localhost.crt")),
         "localhost_key": fwd(p.ssl.join("sites").join("localhost.key")),
         "sites": sites.iter().map(|x| json!({
-            "name": x.name, "host": x.host, "aliases": x.aliases, "docroot": fwd(&x.docroot),
+            "name": x.name, "host": x.host, "url": x.url(), "aliases": x.aliases, "docroot": fwd(&x.docroot),
             "ssl": x.ssl, "cert": x.cert, "key": x.key,
             "proxy": x.proxy.map(|p| format!("http://127.0.0.1:{p}")).unwrap_or_default(),
             // The extra PHP pool this site runs on ("" = the main PHP), and its environment
@@ -319,15 +399,16 @@ pub fn outputs(app: &App) -> Vec<(&'static str, &'static str, PathBuf)> {
 
 /// Render everything. Returns the ids of services whose config changed.
 pub fn generate(app: &App, sites: &[Site]) -> Result<HashSet<String>> {
+    app.secrets.refresh()?;
     let ctx = context(app, sites)?;
-    let env = environment(app);
+    let env = environment(app.paths.usr.join("templates"));
     let mut changed = HashSet::new();
     for (sid, template, target) in outputs(app) {
-        let text = env
-            .get_template(template)
-            .and_then(|t| t.render(&ctx))
-            .with_context(|| format!("rendering {template}"))?;
-        if write_if_changed(&target, &text)? {
+        let text =
+            env.get_template(template).and_then(|t| t.render(&ctx)).with_context(|| format!("rendering {template}"))?;
+        let write =
+            if matches!(sid, "mysql-client" | "phpmyadmin") { crate::util::write_private } else { write_if_changed };
+        if write(&target, &text)? {
             changed.insert(sid.to_string());
         }
     }

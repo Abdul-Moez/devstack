@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use crate::util::{write_if_changed, write_lock};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -14,6 +15,8 @@ pub fn defaults() -> Value {
     json!({
         "hostname_template": "{name}.test",
         "www_dir": "",
+        "workspace": {},
+        "appearance": {"home":"projects","theme":"system","density":"comfortable","accent":"orange"},
         "web_server": "apache",
         "ssl": true,
         "lan_access": false,
@@ -38,6 +41,7 @@ pub fn defaults() -> Value {
         "memcached": {"memory_mb": 64},
         "backup": {"enabled": true, "interval_hours": 8, "keep": 5},
         "quick_app": {"create_database": true, "open_browser": true},
+        "downloads": {"require_checksum": false},
         "updates": {"cacert": true}
     })
 }
@@ -116,6 +120,23 @@ pub fn set_dotted(root: &mut Value, dotted: &str, value: Value) {
     cur.as_object_mut().expect("made an object above").insert(last.to_string(), value);
 }
 
+/// A missing file is the only case in which starting from scratch is safe.
+pub(crate) fn read_object(path: &Path) -> Result<Value> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e).with_context(|| format!("couldn't read {}", path.display())),
+    };
+    parse_object(path, &text)
+}
+
+fn parse_object(path: &Path, text: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    ensure!(value.is_object(), "{} should contain a JSON object", path.display());
+    Ok(value)
+}
+
 /// A JSON file merged over defaults. Interior mutability so it can live in a shared App.
 pub struct JsonStore {
     path: PathBuf,
@@ -126,6 +147,10 @@ pub struct JsonStore {
 }
 
 impl JsonStore {
+    #[cfg(test)]
+    pub(crate) fn memory(data: Value) -> Self {
+        Self { path: PathBuf::new(), defaults: data.clone(), data: Mutex::new(data), seen: Mutex::new(None) }
+    }
     pub fn open(path: PathBuf, defaults: Value) -> Result<Self> {
         let s = JsonStore { path, defaults, data: Mutex::new(Value::Null), seen: Mutex::new(None) };
         s.load()?;
@@ -159,40 +184,40 @@ impl JsonStore {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn load(&self) -> Result<()> {
+    fn read(&self) -> Result<Value> {
         let mut merged = self.defaults.clone();
-        // A missing file means defaults. Any other read error (the file is locked for a moment,
-        // the drive hiccups) is an error: treating it as empty and saving afterwards would
-        // wipe the settings or the process records.
-        let text = match fs::read_to_string(&self.path) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("couldn't read {}", self.path.display())),
-        };
-        if let Some(text) = text {
-            // Some editors (Notepad, PowerShell 5) start UTF-8 files with a byte-order mark.
-            let text = text.trim_start_matches('\u{feff}');
-            if !text.trim().is_empty() {
-                let user: Value = serde_json::from_str(text)
-                    .with_context(|| format!("{} is not valid JSON", self.path.display()))?;
-                deep_merge(&mut merged, &user);
-            }
-        }
-        *self.lock() = merged;
+        deep_merge(&mut merged, &read_object(&self.path)?);
+        Ok(merged)
+    }
+
+    pub fn load(&self) -> Result<()> {
+        let mut data = self.lock();
+        let stamp = self.stamp();
+        *data = self.read()?;
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+        Ok(())
+    }
+
+    /// Merge only the requested changes into the current file. Publish to readers
+    /// after replacement succeeds, so failed edits cannot leak into a later save.
+    pub(crate) fn update(&self, change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
+        let _file = write_lock(&self.path)?;
+        let mut data = self.lock();
+        let mut next = self.read()?;
+        change(&mut next)?;
+        write_if_changed(&self.path, &serde_json::to_string_pretty(&next)?)?;
+        *data = next;
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = self.stamp();
         Ok(())
     }
 
-    pub fn save(&self) -> Result<()> {
-        let text = serde_json::to_string_pretty(&*self.lock())?;
-        if let Some(p) = self.path.parent() {
-            fs::create_dir_all(p)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)?;
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = self.stamp();
-        Ok(())
+    pub fn set_many(&self, changes: &[(String, Value)]) -> Result<()> {
+        self.update(|data| {
+            for (key, value) in changes {
+                set_dotted(data, key, value.clone());
+            }
+            Ok(())
+        })
     }
 
     pub fn snapshot(&self) -> Value {
@@ -235,16 +260,11 @@ impl JsonStore {
         valid(self.u64(&format!("ports.{key}"), default)).or_else(|| valid(default)).unwrap_or(0)
     }
 
-    /// Set a value without saving (call save() afterwards).
-    pub fn put(&self, dotted: &str, value: Value) {
-        set_dotted(&mut self.lock(), dotted, value);
-    }
-
-    /// Set and save. Picks up outside changes first so they aren't overwritten.
     pub fn set(&self, dotted: &str, value: Value) -> Result<()> {
-        self.refresh();
-        self.put(dotted, value);
-        self.save()
+        self.update(|data| {
+            set_dotted(data, dotted, value);
+            Ok(())
+        })
     }
 }
 
@@ -275,15 +295,28 @@ pub struct State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn memory() -> Self {
+        Self { store: JsonStore::memory(json!({})), write: Mutex::new(()) }
+    }
     /// Opens tmp/state.json. A file that isn't valid JSON (a crash mid-write, a bad hand edit)
     /// is moved aside to state.json.bad instead of keeping devstack from starting.
     pub fn open(path: PathBuf) -> Result<Self> {
-        let store = match JsonStore::open(path.clone(), json!({"procs": {}})) {
+        let open = || JsonStore::open(path.clone(), json!({"procs": {}}));
+        let store = match open() {
             Ok(s) => s,
-            Err(_) => {
-                let _ = fs::rename(&path, path.with_extension("json.bad"));
-                JsonStore::open(path, json!({"procs": {}}))?
+            Err(e) if e.is::<serde_json::Error>() => {
+                let _file = write_lock(&path)?;
+                let bad = path.with_extension("json.bad");
+                match open() {
+                    Err(err) if err.is::<serde_json::Error>() && !bad.try_exists()? => {
+                        fs::rename(&path, bad)?;
+                        open()?
+                    }
+                    current => current?,
+                }
             }
+            Err(e) => return Err(e),
         };
         Ok(State { store, write: Mutex::new(()) })
     }
@@ -323,18 +356,15 @@ impl State {
 
     pub fn set_procs(&self, sid: &str, recs: &[ProcRec]) -> Result<()> {
         let _g = self.guard();
-        let _ = self.store.load();
-        let mut procs = match self.store.get("procs") {
-            Value::Object(o) => o,
-            _ => serde_json::Map::new(),
-        };
-        if recs.is_empty() {
-            procs.remove(sid);
-        } else {
-            procs.insert(sid.to_string(), serde_json::to_value(recs)?);
-        }
-        self.store.put("procs", Value::Object(procs));
-        self.store.save()
+        self.store.update(|state| {
+            let procs = state["procs"].as_object_mut().context("expected an object in state.procs")?;
+            if recs.is_empty() {
+                procs.remove(sid);
+            } else {
+                procs.insert(sid.to_string(), serde_json::to_value(recs)?);
+            }
+            Ok(())
+        })
     }
 
     pub fn value(&self, key: &str) -> Value {
@@ -345,8 +375,24 @@ impl State {
 
     pub fn put(&self, key: &str, value: Value) -> Result<()> {
         let _g = self.guard();
-        let _ = self.store.load();
-        self.store.put(key, value);
-        self.store.save()
+        self.store.set(key, value)
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
+        let _g = self.guard();
+        self.store.update(change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuse_corrupt_or_non_object_preferences() {
+        for text in ["", " ", "{", r#"{"editor":"unfinished","#, "[]", "null"] {
+            assert!(parse_object(Path::new("settings.json"), text).is_err(), "{text:?}");
+        }
+        assert_eq!(parse_object(Path::new("sites.json"), "\u{feff}{}").unwrap(), json!({}));
     }
 }

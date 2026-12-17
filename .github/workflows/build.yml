@@ -41,8 +41,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
       - run: cargo build --release --locked
@@ -62,7 +63,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           & $iscc.FullName "/DAppVersion=$env:VERSION" "/DSourceDir=..\target\release" installer\devstack.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-          Compress-Archive -Path target\release\devstack.exe, target\release\ds.exe -DestinationPath "dist\devstack-$env:VERSION-portable.zip"
+          Compress-Archive -Path target\release\devstack.exe, target\release\ds.exe, LICENSE -DestinationPath "dist\devstack-$env:VERSION-portable.zip"
           $sums = Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
           }

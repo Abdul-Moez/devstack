@@ -237,7 +237,8 @@ fn main() {
                         let a = icon[src + 3] as u32;
                         let dst = (((oy + y) * width + ox + x) * 4) as usize;
                         for k in 0..3 {
-                            sheet[dst + k] = ((icon[src + k] as u32 * a + sheet[dst + k] as u32 * (255 - a)) / 255) as u8;
+                            sheet[dst + k] =
+                                ((icon[src + k] as u32 * a + sheet[dst + k] as u32 * (255 - a)) / 255) as u8;
                         }
                     }
                 }

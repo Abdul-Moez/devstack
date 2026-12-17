@@ -7,12 +7,8 @@ use devstack::core::App;
 use devstack::util::exe;
 use devstack::{hosts, ssl};
 
-fn temp_root() -> PathBuf {
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let p = std::env::temp_dir().join(format!("devstack-test-{n}-{}", std::process::id()));
-    fs::create_dir_all(&p).unwrap();
-    p
-}
+mod support;
+use support::temp_root;
 
 /// For tests that start, reload or switch things (all of which sync the hosts file): points
 /// devstack at a fake hosts file inside `root`, and keeps other such tests from changing the
@@ -111,15 +107,26 @@ fn configs_render_and_are_stable() {
     }
     let httpd = fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap();
     assert!(httpd.contains("LoadModule php_module") && !httpd.contains("balancer://"));
-    assert!(httpd.contains("Listen 127.0.0.1:80\n") && httpd.contains("RedirectMatch 404"), "local-only by default, dotfiles blocked");
+    assert!(
+        httpd.contains("Listen 127.0.0.1:80\n") && httpd.contains("RedirectMatch 404"),
+        "local-only by default, dotfiles blocked"
+    );
     assert!(fs::read_to_string(root.join("etc/apache/sites.conf")).unwrap().contains("ServerName blog.test"));
     assert!(fs::read_to_string(root.join("etc/nginx/nginx.conf")).unwrap().contains("server 127.0.0.1:10987;"));
     let nginx_sites = fs::read_to_string(root.join("etc/nginx/sites.conf")).unwrap();
     assert!(nginx_sites.contains("server_name blog.test *.blog.test;"));
-    assert!(nginx_sites.contains("listen 127.0.0.1:80 default_server;") && nginx_sites.contains("listen 127.0.0.1:80;"));
-    assert!(fs::read_to_string(root.join("etc/mysql/my.ini")).unwrap().contains("loose-mysqlx-bind-address = 127.0.0.1"));
+    assert!(
+        nginx_sites.contains("listen 127.0.0.1:80 default_server;") && nginx_sites.contains("listen 127.0.0.1:80;")
+    );
+    assert!(fs::read_to_string(root.join("etc/mysql/my.ini"))
+        .unwrap()
+        .contains("loose-mysqlx-bind-address = 127.0.0.1"));
     let ini = fs::read_to_string(php.join("php.ini")).unwrap();
-    assert!(ini.contains("extension=curl") && ini.contains("zend_extension=opcache") && !ini.contains("zend_extension=xdebug"));
+    assert!(
+        ini.contains("extension=curl")
+            && ini.contains("zend_extension=opcache")
+            && !ini.contains("zend_extension=xdebug")
+    );
     assert!(app.generate(&|_| {}).unwrap().is_empty(), "second generate should change nothing");
 
     app.settings.set("lan_access", serde_json::json!(true)).unwrap();
@@ -136,7 +143,9 @@ fn configs_render_and_are_stable() {
     let httpd = fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap();
     assert!(!httpd.contains("LoadModule php_module"));
     assert!(httpd.contains(r#"SetHandler "proxy:balancer://php/""#), "balancer handler needs its trailing slash");
-    assert!(httpd.contains(r#"ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^/([A-Za-z]:/.*)$#" SCRIPT_FILENAME "%{unescape:$1}""#));
+    assert!(httpd.contains(
+        r#"ProxyFCGISetEnvIf "reqenv('SCRIPT_FILENAME') =~ m#^/([A-Za-z]:/.*)$#" SCRIPT_FILENAME "%{unescape:$1}""#
+    ));
     let _ = fs::remove_dir_all(root);
 }
 
@@ -146,14 +155,28 @@ fn host_names_from_overrides_are_validated() {
     for ok in ["blog.test", "my-blog.test", "a.b.c", "shop.local", "x1.test"] {
         assert!(valid_host(ok), "{ok} should be accepted");
     }
-    for bad in ["", "-x.test", "x-.test", "a b.test", "evil.test\n1.2.3.4 bank.com", "*.x.test", "a..test", "UPPER.test", "a_b.test"] {
+    for bad in [
+        "",
+        "-x.test",
+        "x-.test",
+        "a b.test",
+        "evil.test\n1.2.3.4 bank.com",
+        "*.x.test",
+        "a..test",
+        "UPPER.test",
+        "a_b.test",
+    ] {
         assert!(!valid_host(bad), "{bad:?} should be rejected");
     }
 
     let root = temp_root();
     let app = App::new(Some(root.clone())).unwrap();
     fs::create_dir_all(root.join("www/shop")).unwrap();
-    fs::write(root.join("usr/sites.json"), r#"{"shop": {"aliases": ["Shop.Local", "bad alias", "x.test\n9.9.9.9 bank.com"]}}"#).unwrap();
+    fs::write(
+        root.join("usr/sites.json"),
+        r#"{"shop": {"aliases": ["Shop.Local", "bad alias", "x.test\n9.9.9.9 bank.com"]}}"#,
+    )
+    .unwrap();
     let shop = app.sites().into_iter().find(|s| s.name == "shop").unwrap();
     assert_eq!(shop.aliases, ["shop.local"]);
     fs::write(root.join("usr/sites.json"), r#"{"shop": {"host": "bank.com 1.2.3.4"}}"#).unwrap();
@@ -196,7 +219,10 @@ fn php_7_0_and_7_1_get_full_extension_file_names() {
     app.generate(&|_| {}).unwrap();
     let ini = fs::read_to_string(php.join("php.ini")).unwrap();
     assert!(ini.contains("extension=php_curl.dll") && ini.contains("zend_extension=php_opcache.dll"), "{ini}");
-    assert!(ini.find("extension=php_mbstring.dll").unwrap() < ini.find("extension=php_exif.dll").unwrap(), "mbstring loads before exif");
+    assert!(
+        ini.find("extension=php_mbstring.dll").unwrap() < ini.find("extension=php_exif.dll").unwrap(),
+        "mbstring loads before exif"
+    );
     assert!(ini.contains("serialize_precision = -1"));
     let _ = fs::remove_dir_all(root);
 }
@@ -237,7 +263,11 @@ fn quick_app_recipes_merge_with_the_users_own() {
     for n in ["Laravel", "WordPress", "Django", "Flask", "Laravel 8 (PHP 7.3+)"] {
         assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
     }
-    fs::write(root.join("usr/quickapps.json"), r#"[{"name": "Flask", "type": "blank"}, {"name": "Mine", "type": "blank"}]"#).unwrap();
+    fs::write(
+        root.join("usr/quickapps.json"),
+        r#"[{"name": "Flask", "type": "blank"}, {"name": "Mine", "type": "blank"}]"#,
+    )
+    .unwrap();
     let list = devstack::quickapp::recipes(&app);
     assert_eq!(list.iter().find(|r| r.name == "Flask").unwrap().kind, "blank", "user recipe replaces the built-in one");
     assert!(list.iter().any(|r| r.name == "Mine") && list.iter().any(|r| r.name == "Django"));
@@ -286,12 +316,24 @@ fn quick_add_menu_is_grouped_by_tool() {
     let app = App::new(Some(root.clone())).unwrap();
     let catalogue = devstack::packages::catalogue(&app);
     let menu = quick_add_menu(&catalogue);
-    let groups: Vec<&str> = menu.iter().filter_map(|n| if let Node::Sub(l, _) = n { Some(l.as_str()) } else { None }).collect();
+    let groups: Vec<&str> =
+        menu.iter().filter_map(|n| if let Node::Sub(l, _) = n { Some(l.as_str()) } else { None }).collect();
     for g in ["PHP", "MySQL / MariaDB", "PostgreSQL", "Python", "Node.js"] {
         assert!(groups.contains(&g), "{g} missing from {groups:?}");
     }
     assert_eq!(count(&menu) - groups.len(), catalogue.len(), "every package appears exactly once");
-    for id in ["php-7.0", "php-7.4", "python-3.8", "python-3.15", "mysql-5.6", "mysql-5.7", "mariadb-10.6", "postgresql-13", "nodejs-16", "composer-lts"] {
+    for id in [
+        "php-7.0",
+        "php-7.4",
+        "python-3.8",
+        "python-3.15",
+        "mysql-5.6",
+        "mysql-5.7",
+        "mariadb-10.6",
+        "postgresql-13",
+        "nodejs-16",
+        "composer-lts",
+    ] {
         assert!(catalogue.iter().any(|p| p.id == id), "{id} missing from the catalogue");
     }
     let _ = fs::remove_dir_all(root);
@@ -320,7 +362,13 @@ fn tools_without_an_exe_are_still_found() {
 #[test]
 fn download_names_cannot_escape_their_folder() {
     use devstack::util::safe_file_name;
-    for ok in ["php-8.4.14-ts", "composer.phar", "go1.23.4.windows-amd64.zip", "MinGit-2.47.1-64-bit.zip", "phpMyAdmin-6.0+snapshot.zip"] {
+    for ok in [
+        "php-8.4.14-ts",
+        "composer.phar",
+        "go1.23.4.windows-amd64.zip",
+        "MinGit-2.47.1-64-bit.zip",
+        "phpMyAdmin-6.0+snapshot.zip",
+    ] {
         assert!(safe_file_name(ok), "{ok} should be accepted");
     }
     for bad in ["", "..", "../bin", "php-../../x", "a/b", r"a\b", "C:x", ".hidden", "x\ny"] {
@@ -381,16 +429,26 @@ fn ports_fall_back_to_defaults_and_processes_are_tracked() {
     assert_eq!(app.settings.port("http"), 8080);
     let me = devstack::procs::record(std::process::id());
     assert!(me.ctime > 0 && devstack::procs::alive(&me));
-    assert!(!devstack::procs::alive(&devstack::settings::ProcRec { pid: me.pid, ctime: me.ctime + 1000, ..Default::default() }),
-            "a reused PID (different start time) is not our process");
+    assert!(
+        !devstack::procs::alive(&devstack::settings::ProcRec {
+            pid: me.pid,
+            ctime: me.ctime + 1000,
+            ..Default::default()
+        }),
+        "a reused PID (different start time) is not our process"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn menu_actions_round_trip_through_tray_ids() {
     use devstack::gui::menu::Action;
-    for a in [Action::StartAll, Action::Version("php".into(), "php-8.4.14-ts".into()), Action::Ext("gd".into(), true),
-              Action::OpenPath(PathBuf::from(r"C:\devstack\www"))] {
+    for a in [
+        Action::StartAll,
+        Action::Version("php".into(), "php-8.4.14-ts".into()),
+        Action::Ext("gd".into(), true),
+        Action::OpenPath(PathBuf::from(r"C:\devstack\www")),
+    ] {
         assert_eq!(Action::from_id(&a.id()), Some(a));
     }
 }
@@ -413,10 +471,11 @@ fn quick_add_catalogue_is_valid() {
 #[test]
 fn new_series_are_discovered_from_the_sources() {
     use serde_json::json;
-    let have: std::collections::HashSet<String> = ["php-8.5", "python-3.15", "nodejs-26", "mariadb-11.4", "postgresql-18", "mongodb-8.0"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let have: std::collections::HashSet<String> =
+        ["php-8.5", "python-3.15", "nodejs-26", "mariadb-11.4", "postgresql-18", "mongodb-8.0"]
+            .into_iter()
+            .map(String::from)
+            .collect();
     let php = json!({"8.5": {}, "8.6": {}});
     let nuget = json!({"versions": ["3.7.9", "3.15.2", "3.16.0", "3.17.0-a1"]});
     let node = json!([
@@ -433,12 +492,23 @@ fn new_series_are_discovered_from_the_sources() {
     ]});
     let pg = json!([{"major": "19", "supported": true}, {"major": "12", "supported": false}, {"major": "18", "supported": true}]);
     let mongo = json!({"versions": [{"version": "9.1.0", "production_release": true}, {"version": "5.0.1", "production_release": true}]});
-    let ids: Vec<String> = devstack::packages::new_packages(&have, Some(&php), Some(&nuget), Some(&node), Some(&mariadb), Some(&pg), Some(&mongo))
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    assert_eq!(ids, ["php-8.6", "python-3.16", "nodejs-29", "nodejs-28", "mariadb-13.0", "postgresql-19", "mongodb-9.1"],
-               "no pre-releases, no old odd Node majors, no RC MariaDB, no unsupported PostgreSQL, no Python < 3.8");
+    let ids: Vec<String> = devstack::packages::new_packages(
+        &have,
+        Some(&php),
+        Some(&nuget),
+        Some(&node),
+        Some(&mariadb),
+        Some(&pg),
+        Some(&mongo),
+    )
+    .into_iter()
+    .map(|p| p.id)
+    .collect();
+    assert_eq!(
+        ids,
+        ["php-8.6", "python-3.16", "nodejs-29", "nodejs-28", "mariadb-13.0", "postgresql-19", "mongodb-9.1"],
+        "no pre-releases, no old odd Node majors, no RC MariaDB, no unsupported PostgreSQL, no Python < 3.8"
+    );
 }
 
 #[test]
@@ -472,7 +542,16 @@ fn laravel_versions_come_from_packagist() {
     ]}});
     let r = devstack::quickapp::laravel_recipes(&packagist);
     let names: Vec<&str> = r.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["Laravel 14 (PHP 8.4+)", "Laravel 13 (PHP 8.3+)", "Laravel 8 (PHP 7.3+)", "Laravel 6 LTS (PHP 7.2+)", "Laravel 5.5 LTS (PHP 7.0+)"]);
+    assert_eq!(
+        names,
+        [
+            "Laravel 14 (PHP 8.4+)",
+            "Laravel 13 (PHP 8.3+)",
+            "Laravel 8 (PHP 7.3+)",
+            "Laravel 6 LTS (PHP 7.2+)",
+            "Laravel 5.5 LTS (PHP 7.0+)"
+        ]
+    );
     assert_eq!(r[0].package.as_deref(), Some("laravel/laravel:^14.0"));
     assert_eq!(r[4].package.as_deref(), Some("laravel/laravel:5.5.*"));
 
@@ -544,10 +623,18 @@ fn projects_choose_their_own_versions() {
 #[test]
 fn web_folder_can_be_another_folder_inside_the_project() {
     use devstack::sites::{clean_docroot, docroot_candidates, set_docroot};
-    for (given, want) in [("another_folder", "another_folder"), ("src\\public\\", "src/public"), ("/web/", "web"), (".", "."), ("o'brien", "o'brien")] {
+    for (given, want) in [
+        ("another_folder", "another_folder"),
+        ("src\\public\\", "src/public"),
+        ("/web/", "web"),
+        (".", "."),
+        ("o'brien", "o'brien"),
+    ] {
         assert_eq!(clean_docroot(given).as_deref(), Some(want), "{given}");
     }
-    for bad in ["", "..", "../other", "a/../../b", "C:\\Windows", "a\"\nInclude evil.conf", "a\nb", "x;y", "a/$host", "a/./b"] {
+    for bad in
+        ["", "..", "../other", "a/../../b", "C:\\Windows", "a\"\nInclude evil.conf", "a\nb", "x;y", "a/$host", "a/./b"]
+    {
         assert_eq!(clean_docroot(bad), None, "{bad:?} must be refused");
     }
 
@@ -562,7 +649,11 @@ fn web_folder_can_be_another_folder_inside_the_project() {
     let site = |name: &str| app.sites().into_iter().find(|s| s.name == name).unwrap();
 
     assert!(site("shop").docroot.ends_with("shop"), "the project folder stays the default");
-    assert_eq!(docroot_candidates(&site("shop").path, 10), ["another_folder", "deep/web"], "nearest first, vendor skipped");
+    assert_eq!(
+        docroot_candidates(&site("shop").path, 10),
+        ["another_folder", "deep/web"],
+        "nearest first, vendor skipped"
+    );
 
     set_docroot(&app, "shop", Some("another_folder")).unwrap();
     assert!(site("shop").docroot.ends_with("another_folder"));
@@ -579,7 +670,11 @@ fn web_folder_can_be_another_folder_inside_the_project() {
     assert!(site("blog").docroot.ends_with("public"));
 
     // A hand-written override that points outside the project is ignored.
-    fs::write(root.join("usr/sites.json"), r#"{"shop": {"docroot": "../../Windows"}, "blog": {"docroot": "C:/Windows"}}"#).unwrap();
+    fs::write(
+        root.join("usr/sites.json"),
+        r#"{"shop": {"docroot": "../../Windows"}, "blog": {"docroot": "C:/Windows"}}"#,
+    )
+    .unwrap();
     assert!(site("shop").docroot.ends_with("shop") && site("blog").docroot.ends_with("public"));
 
     // The web servers get the chosen folder.
@@ -634,7 +729,10 @@ fn laragon_folders_are_used_in_place_and_never_written_to() {
     let before = snapshot(&lara);
 
     assert!(app.versions("php").is_empty(), "nothing is used until it is turned on");
-    assert!(laragon::detect(&app).is_some_and(|p| p.ends_with("laragon")), "a Laragon next to devstack's folder is found");
+    assert!(
+        laragon::detect(&app).is_some_and(|p| p.ends_with("laragon")),
+        "a Laragon next to devstack's folder is found"
+    );
     assert!(laragon::use_all(&app, &root.join("nope"), &|_| {}).is_err(), "a folder without laragon.exe is refused");
     laragon::use_all(&app, &lara, &|_| {}).unwrap();
 
@@ -645,7 +743,11 @@ fn laragon_folders_are_used_in_place_and_never_written_to() {
     assert_eq!(app.active("nodejs").unwrap().name, "node-v22");
     assert_eq!(app.active("mysql").unwrap().name, "mysql-8.0.30-winx64", "the build whose data folder Laragon has");
     let data = mysql_data_dir(&app, &app.active("mysql").unwrap());
-    assert!(data.starts_with(&lara) && data.ends_with("mysql-8"), "Laragon calls 8.0's folder mysql-8: {}", data.display());
+    assert!(
+        data.starts_with(&lara) && data.ends_with("mysql-8"),
+        "Laragon calls 8.0's folder mysql-8: {}",
+        data.display()
+    );
 
     // A series Laragon has no data for gets its folder in devstack's own data folder.
     app.settings.set("versions.mysql", serde_json::json!("mysql-8.4.3-winx64")).unwrap();
@@ -741,7 +843,10 @@ fn settings_cannot_smuggle_code_into_generated_configs() {
     let dashboard = root.join("etc/dashboard/index.php");
     let text = fs::read_to_string(&dashboard).unwrap();
     assert!(text.contains(r"o\'brien"), "quotes are escaped");
-    assert!(!text.contains("system(") && text.contains("{name}.test"), "an invalid host name template is replaced by {{name}}.test");
+    assert!(
+        !text.contains("system(") && text.contains("{name}.test"),
+        "an invalid host name template is replaced by {{name}}.test"
+    );
     let pma = fs::read_to_string(root.join("bin/phpmyadmin/phpmyadmin-5.2.3/config.inc.php")).unwrap();
     assert!(pma.contains("['port'] = '3306';") && pma.contains(r"o\'brien"), "the port is a number again: {pma}");
     let ini = fs::read_to_string(root.join("bin/php/php-8.4.14-ts/php.ini")).unwrap();
@@ -774,9 +879,11 @@ fn local_ca_can_only_vouch_for_local_names() {
     assert_eq!(ssl::thumbprint(&app.paths).unwrap(), thumb, "covered hosts keep the CA");
 
     let ca = ssl::ca_files(&app.paths).0;
-    let verify = |crt: &Path| std::process::Command::new("openssl").args(["verify", "-CAfile"]).arg(&ca).arg(crt).output();
+    let verify =
+        |crt: &Path| std::process::Command::new("openssl").args(["verify", "-CAfile"]).arg(&ca).arg(crt).output();
     let (good, _, _) = ssl::ensure_cert(&app.paths, "shop.test", &hosts).unwrap();
-    let (local, _, _) = ssl::ensure_cert(&app.paths, "localhost", &["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let (local, _, _) =
+        ssl::ensure_cert(&app.paths, "localhost", &["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
     // What a thief with the CA key could try: a certificate for a real site.
     let (evil, _, _) = ssl::ensure_cert(&app.paths, "bank", &["www.bank.com".to_string()]).unwrap();
     if let Ok(out) = verify(&good) {
@@ -823,7 +930,10 @@ fn settings_page_saves_only_what_was_changed_on_it() {
     edited["ports"]["mysql"] = json!(3307);
     let keys = ["lan_access", "php.timezone", "ports"];
     let got = changed_keys(&original, &edited, &keys);
-    assert_eq!(got, vec![("php.timezone".to_string(), json!("Asia/Karachi")), ("ports.mysql".to_string(), json!(3307))]);
+    assert_eq!(
+        got,
+        vec![("php.timezone".to_string(), json!("Asia/Karachi")), ("ports.mysql".to_string(), json!(3307))]
+    );
     assert!(changed_keys(&original, &original, &keys).is_empty(), "nothing changed, nothing written");
 }
 
@@ -839,14 +949,39 @@ fn session_and_upload_folders_exist_from_the_start() {
 fn failed_and_unfinished_backups_never_push_out_good_ones() {
     use devstack::database::{dump_file_stem, newest_backup, prune, prune_incomplete};
     let root = temp_root();
-    for d in ["20261201-100000", "20261202-100000", "20261203-100000", "20261204-100000.partial", "20261205-100000-incomplete",
-              "20261206-100000-incomplete", "20261207-100000-incomplete"] {
-        fs::create_dir_all(root.join(d)).unwrap();
+    for d in [
+        "20261201-100000",
+        "20261202-100000",
+        "20261203-100000",
+        "20261204-100000.partial",
+        "20261205-100000-incomplete",
+        "20261206-100000-incomplete",
+        "20261207-100000-incomplete",
+    ] {
+        let run = root.join(d);
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("shop.sql"), "SELECT 1;").unwrap();
+        if !d.ends_with(".partial") {
+            let record = serde_json::json!({
+                "stamp": d.trim_end_matches("-incomplete"),
+                "complete": !d.ends_with("-incomplete"),
+                "version": "mysql-8.4.4", "files": ["shop.sql"],
+                "source": {"engine":"mysql", "series":"8.4", "data_dir":"data/mysql-8.4"}
+            });
+            fs::write(run.join("devstack-backup.json"), record.to_string()).unwrap();
+        }
     }
-    assert_eq!(newest_backup(&root).unwrap().file_name().unwrap(), "20261203-100000", "only finished runs can be restored");
+    assert_eq!(
+        newest_backup(&root).unwrap().file_name().unwrap(),
+        "20261203-100000",
+        "only finished runs can be restored"
+    );
     prune(&root, 2);
     assert!(!root.join("20261201-100000").exists() && root.join("20261202-100000").exists());
-    assert!(root.join("20261204-100000.partial").exists() && root.join("20261205-100000-incomplete").exists(), "unfinished runs don't count");
+    assert!(
+        root.join("20261204-100000.partial").exists() && root.join("20261205-100000-incomplete").exists(),
+        "unfinished runs don't count"
+    );
     prune_incomplete(&root, 2);
     assert!(!root.join("20261205-100000-incomplete").exists() && root.join("20261207-100000-incomplete").exists());
 
@@ -918,7 +1053,8 @@ fn state_readers_never_lose_a_write() {
 fn a_broken_hosts_block_never_takes_the_users_lines() {
     let block = hosts::build_block(&["a.test".into()]);
     // An unterminated block, then the user's own lines, then a complete block.
-    let text = format!("127.0.0.1 localhost\n{}\n127.0.0.1 old.test\n10.0.0.5 nas.home\n# mine\n\n{block}\n", hosts::BEGIN);
+    let text =
+        format!("127.0.0.1 localhost\n{}\n127.0.0.1 old.test\n10.0.0.5 nas.home\n# mine\n\n{block}\n", hosts::BEGIN);
     let fixed = hosts::with_block(&text, &block);
     assert!(fixed.contains("10.0.0.5 nas.home") && fixed.contains("# mine"), "{fixed}");
     assert!(!fixed.contains("old.test"));
@@ -1026,7 +1162,9 @@ fn a_site_can_run_on_its_own_php_with_its_own_values() {
     // Validation of environment values (they end up inside quoted config strings).
     let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
     assert_eq!(env_problem(&pair("APP_ENV", "maktaba")), None);
-    for (k, v) in [("1X", "a"), ("PHPRC", "x"), ("http_host", "x"), ("A", "x\"y"), ("A", "x\\y"), ("A", "a\nb"), ("A", "${X}")] {
+    for (k, v) in
+        [("1X", "a"), ("PHPRC", "x"), ("http_host", "x"), ("A", "x\"y"), ("A", "x\\y"), ("A", "a\nb"), ("A", "${X}")]
+    {
         assert!(env_problem(&pair(k, v)).is_some(), "{k}={v:?} should be refused");
     }
     assert!(env_problem(&[("A".into(), "1".into()), ("a".into(), "2".into())]).unwrap().contains("twice"));
@@ -1048,7 +1186,10 @@ fn a_site_can_run_on_its_own_php_with_its_own_values() {
 
     let httpd = fs::read_to_string(root.join("etc/apache/httpd.conf")).unwrap();
     assert!(httpd.contains("LoadModule php_module"), "the main PHP stays inside Apache");
-    assert!(httpd.contains(r#"<Proxy "balancer://php_7_1_33_ts">"#) && httpd.contains(&format!("fcgi://127.0.0.1:{}", ports[0])));
+    assert!(
+        httpd.contains(r#"<Proxy "balancer://php_7_1_33_ts">"#)
+            && httpd.contains(&format!("fcgi://127.0.0.1:{}", ports[0]))
+    );
     assert!(httpd.contains("ProxyFCGISetEnvIf"), "the SCRIPT_FILENAME fix is needed for pools too");
     assert!(httpd.contains("<FilesMatch \"^\\.\">"), "dotfiles are refused by file name too");
     let sites_conf = fs::read_to_string(root.join("etc/apache/sites.conf")).unwrap();
@@ -1124,7 +1265,11 @@ fn reload_that_restarts_a_pool_keeps_the_certificates_in_the_web_config() {
     let text = fs::read_to_string(&conf).unwrap();
     assert!(!text.contains("SSLCertificateFile \"\""), "certificate paths must survive: {text}");
     assert!(text.contains("erp.test.crt"));
-    assert!(devstack::services::recorded_pools(&app).is_empty() || !devstack::services::extra_pool_running(&app, "php-7.4.33-ts"), "no web server: the pool is stopped");
+    assert!(
+        devstack::services::recorded_pools(&app).is_empty()
+            || !devstack::services::extra_pool_running(&app, "php-7.4.33-ts"),
+        "no web server: the pool is stopped"
+    );
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(root);
@@ -1187,7 +1332,10 @@ fn a_users_own_comment_that_looks_like_a_marker_stays_in_the_hosts_file() {
     let block = hosts::build_block(&["a.test".into()]);
     let with = hosts::with_block(&mine, &block);
     assert!(with.contains("notes of my own") && with.contains("10.0.0.5 nas.home"), "{with}");
-    assert!(hosts::block_is_safe(&with), "a stray carriage return or look-alike outside the block must not block updates");
+    assert!(
+        hosts::block_is_safe(&with),
+        "a stray carriage return or look-alike outside the block must not block updates"
+    );
     assert_eq!(hosts::with_block(&with, ""), hosts::with_block(&mine, ""), "idempotent outside the block");
 }
 

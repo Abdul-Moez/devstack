@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use rcgen::{
-    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
-    KeyPair, KeyUsagePurpose, NameConstraints, SerialNumber,
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints, SerialNumber,
 };
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -116,9 +116,12 @@ fn create_ca(paths: &Paths, zones: &[String]) -> Result<(String, String)> {
     params.not_after = now + time::Duration::days(CA_DAYS);
     let cert = params.self_signed(&kp)?;
     // Each file is written whole and swapped in (never a half-written key or certificate).
-    crate::util::write_if_changed(&key, &kp.serialize_pem())?;
+    crate::util::write_private(&key, &kp.serialize_pem())?;
     crate::util::write_if_changed(&crt, &cert.pem())?;
-    crate::util::write_if_changed(&ca_meta(paths), &serde_json::to_string_pretty(&json!({"zones": zones, "rules": ZONE_RULES}))?)?;
+    crate::util::write_if_changed(
+        &ca_meta(paths),
+        &serde_json::to_string_pretty(&json!({"zones": zones, "rules": ZONE_RULES}))?,
+    )?;
     Ok((cert.pem(), kp.serialize_pem()))
 }
 
@@ -200,7 +203,10 @@ pub fn ensure_cert(paths: &Paths, name: &str, hosts: &[String]) -> Result<(PathB
     let kp = KeyPair::generate()?;
     let mut params = CertificateParams::new(wanted.clone())?;
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, wanted.iter().find(|h| !h.starts_with('*')).cloned().unwrap_or_else(|| wanted[0].clone()));
+    dn.push(
+        DnType::CommonName,
+        wanted.iter().find(|h| !h.starts_with('*')).cloned().unwrap_or_else(|| wanted[0].clone()),
+    );
     params.distinguished_name = dn;
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
@@ -212,10 +218,13 @@ pub fn ensure_cert(paths: &Paths, name: &str, hosts: &[String]) -> Result<(PathB
     params.not_after = now + time::Duration::days(CERT_DAYS);
     let cert = params.signed_by(&kp, &ca_cert, &ca_key)?;
     fs::create_dir_all(&dir)?;
-    fs::write(&key, kp.serialize_pem())?;
+    crate::util::write_private(&key, &kp.serialize_pem())?;
     fs::write(&crt, cert.pem())?;
     let expires = now_secs() + CERT_DAYS as u64 * 86400;
-    fs::write(&meta_path, serde_json::to_string_pretty(&json!({"hosts": wanted, "ca": ca_thumb, "expires": expires}))?)?;
+    fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&json!({"hosts": wanted, "ca": ca_thumb, "expires": expires}))?,
+    )?;
     Ok((crt, key, true))
 }
 
@@ -233,8 +242,11 @@ pub fn trust(paths: &Paths) -> Result<bool> {
     }
     ensure_ca(paths)?;
     let (crt, _) = ca_files(paths);
-    let out = run(command("certutil", ["-user".to_string(), "-addstore".into(), "Root".into(), crt.display().to_string()]), Duration::from_secs(600))
-        .context("running certutil")?;
+    let out = run(
+        command("certutil", ["-user".to_string(), "-addstore".into(), "Root".into(), crt.display().to_string()]),
+        Duration::from_secs(600),
+    )
+    .context("running certutil")?;
     if out.ok() {
         remove_old_cas(paths);
     }

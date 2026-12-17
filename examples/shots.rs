@@ -13,12 +13,16 @@ fn main() {
     }
     let out = std::path::PathBuf::from(args.remove(0));
     let mut size = (1140.0, 760.0);
-    if let Some((w, h)) = args.first().and_then(|a| a.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+    if let Some((w, h)) =
+        args.first().and_then(|a| a.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+    {
         size = (w, h);
         args.remove(0);
     }
     if args.is_empty() {
-        args = ["overview", "sites", "new", "php", "databases", "install", "tools", "logs", "settings"].map(String::from).to_vec();
+        args = ["overview", "sites", "new", "php", "databases", "install", "tools", "logs", "settings"]
+            .map(String::from)
+            .to_vec();
     }
     match devstack::gui::render_pages(&out, &args, size) {
         Ok(files) => {

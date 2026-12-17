@@ -3,14 +3,14 @@
 ;
 ; What it does:
 ;   * asks for an install folder (default C:\devstack; must be writable, so not Program Files)
-;   * installs only devstack.exe, ds.exe and the uninstaller
+;   * installs devstack.exe, ds.exe, LICENSE and the uninstaller
 ;   * lets the user pick which tools to download right away (runs `ds setup`)
 ;   * offers: desktop icon, add tools to PATH, run at Windows startup
 ;   * installs the Visual C++ runtime if it's missing (Apache/PHP/MySQL need it)
 ;   * uninstall stops services and asks before deleting projects and databases
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
@@ -20,12 +20,17 @@
 AppId={{8C3E5F7A-2B1D-4E6F-9A0C-DE57AC4B1F10}
 AppName=devstack
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
 AppPublisher=devstack
 DefaultDirName={sd}\devstack
 DisableProgramGroupPage=yes
 ; Always a per-user install: devstack must never run elevated, and its folder must stay
 ; writable by the user (an elevated "all users" install would break both).
 PrivilegesRequired=lowest
+; /PORTABLE=1 /VERYSILENT /DIR=... extracts only the application files.
+Uninstallable=not PortableMode
+CreateUninstallRegKey=not PortableMode
 OutputDir=..\dist
 OutputBaseFilename=devstack-setup-{#AppVersion}
 SetupIconFile=..\assets\devstack.ico
@@ -113,25 +118,26 @@ Name: "addpath"; Description: "Add php, composer, node, mysql... to my PATH"; Fl
 Name: "autostart"; Description: "Run devstack when Windows starts"; Flags: unchecked
 
 [Files]
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\devstack.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\ds.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\devstack"; Filename: "{app}\devstack.exe"
-Name: "{autodesktop}\devstack"; Filename: "{app}\devstack.exe"; Tasks: desktopicon
+Name: "{autoprograms}\devstack"; Filename: "{app}\devstack.exe"; Check: not PortableMode
+Name: "{autodesktop}\devstack"; Filename: "{app}\devstack.exe"; Tasks: desktopicon; Check: not PortableMode
 
 [Run]
 ; Only this Windows account (plus SYSTEM and Administrators) may read or change the folder.
 ; A folder made in a drive's root otherwise lets every account on the PC replace devstack's
 ; programs and read its passwords and the local CA's key.
-Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /inheritance:r /grant:r ""{%USERDOMAIN}\{username}:(OI)(CI)F"" ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"""; StatusMsg: "Keeping the folder private to your account..."; Flags: runhidden waituntilterminated
-Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Check: VcRedistDownloaded; Flags: shellexec waituntilterminated
+Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /inheritance:r /grant:r ""{%USERDOMAIN}\{username}:(OI)(CI)F"" ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"""; StatusMsg: "Keeping the folder private to your account..."; Flags: runhidden waituntilterminated; Check: not PortableMode
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Check: not PortableMode and VcRedistDownloaded; Flags: shellexec waituntilterminated
 ; A silent install must never wait for a key press when a download fails.
-Filename: "{app}\ds.exe"; Parameters: "setup --pause-on-error --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: HasPackages and not WizardSilent; Flags: waituntilterminated
-Filename: "{app}\ds.exe"; Parameters: "setup --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: HasPackages and WizardSilent; Flags: runhidden waituntilterminated
-Filename: "{app}\ds.exe"; Parameters: "path add"; Tasks: addpath; Flags: runhidden waituntilterminated
-Filename: "{app}\ds.exe"; Parameters: "autostart on"; Tasks: autostart; Flags: runhidden waituntilterminated
-Filename: "{app}\devstack.exe"; Description: "Open devstack now"; Flags: postinstall nowait skipifsilent runasoriginaluser
+Filename: "{app}\ds.exe"; Parameters: "setup --pause-on-error --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: not PortableMode and HasPackages and not WizardSilent; Flags: waituntilterminated
+Filename: "{app}\ds.exe"; Parameters: "setup --packages {code:SetupPackages}"; StatusMsg: "Downloading the selected tools (this can take a few minutes)..."; Check: not PortableMode and HasPackages and WizardSilent; Flags: runhidden waituntilterminated
+Filename: "{app}\ds.exe"; Parameters: "path add"; Tasks: addpath; Flags: runhidden waituntilterminated; Check: not PortableMode
+Filename: "{app}\ds.exe"; Parameters: "autostart on"; Tasks: autostart; Flags: runhidden waituntilterminated; Check: not PortableMode
+Filename: "{app}\devstack.exe"; Description: "Open devstack now"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: not PortableMode
 
 [UninstallRun]
 Filename: "{app}\ds.exe"; Parameters: "stop --force"; Flags: runhidden waituntilterminated; RunOnceId: "StopServices"
@@ -145,6 +151,18 @@ var
 
 { Current Apache Lounge builds are made with Visual Studio 2026 (VS18) and need a 14.50+
   runtime; an older 2015-2022 runtime counts as missing. }
+function PortableMode: Boolean;
+begin
+  Result := ExpandConstant('{param:PORTABLE|0}') = '1';
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := not PortableMode or (WizardSilent and (ExpandConstant('{param:DIR|}') <> ''));
+  if not Result then
+    SuppressibleMsgBox('Portable extraction requires /VERYSILENT and an explicit /DIR= folder.', mbError, MB_OK, IDOK);
+end;
+
 function VcRedistInstalled: Boolean;
 var
   Installed, Minor: Cardinal;
@@ -191,7 +209,7 @@ begin
     Result := False;
     exit;
   end;
-  if (CurPageID = wpReady) and not VcRedistInstalled then
+  if (CurPageID = wpReady) and not PortableMode and not VcRedistInstalled then
   begin
     VcPage.Clear;
     VcPage.Add('https://aka.ms/vc14/vc_redist.x64.exe', 'vc_redist.x64.exe', '');

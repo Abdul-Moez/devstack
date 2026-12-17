@@ -8,10 +8,16 @@ installation is just those two files; all runtime data is created next to them.
 It is a port of a Python prototype whose behavior was tested against real Apache, Nginx,
 php-cgi, MariaDB, Redis and Memcached. The Rust version passed the same live tests on Linux.
 
+## Development changes
+
+See [contributor notes](docs/contributing/README.md) for the current module map.
+Projects is the default home page. Services was previously called Overview.
+The following historical checks apply to earlier revisions.
+
 ## Status (2026-12-14)
 
-The fixes, the new window and per-site PHP from `HANDOFF-fixes-and-ui.md` and
-`HANDOFF-per-site-php.md` are built. `cargo clippy --all-targets -- -D warnings` is clean and
+The fixes, the new window and per-site PHP from `docs/contributing/HANDOFF-fixes-and-ui.md` and
+`docs/contributing/HANDOFF-per-site-php.md` are built. `cargo clippy --all-targets -- -D warnings` is clean and
 42 tests pass. Live-tested in dev-root with Laragon's binaries:
 * per-site PHP on Apache (module and non-thread-safe main) and on Nginx;
 * environment values and HTTPS reaching php-cgi;

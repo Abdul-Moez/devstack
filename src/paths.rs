@@ -71,7 +71,9 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> Result<()> {
-        for d in [&self.bin, &self.etc, &self.data, &self.logs, &self.tmp, &self.usr, &self.backup, &self.www, &self.ssl] {
+        for d in
+            [&self.bin, &self.etc, &self.data, &self.logs, &self.tmp, &self.usr, &self.backup, &self.www, &self.ssl]
+        {
             fs::create_dir_all(d)?;
         }
         for d in ["apache", "nginx", "templates"] {
@@ -91,7 +93,10 @@ impl Paths {
         for (name, text) in starters {
             let p = self.usr.join(name);
             if !p.exists() {
-                fs::write(p, text)?;
+                let _file = crate::util::write_lock(&p)?;
+                if !p.try_exists()? {
+                    crate::util::write_if_changed(&p, text)?;
+                }
             }
         }
         Ok(())

@@ -38,6 +38,8 @@ enum Cmd {
     Status,
     /// List sites from www/.
     Sites,
+    /// Start the services in a project’s profile and open its local address.
+    Open { name: String },
     /// List installed versions.
     Versions { tool: Option<String> },
     /// Switch version: ds use php php-8.4.14-ts
@@ -58,7 +60,10 @@ enum Cmd {
     New { recipe: String, name: String },
     /// PHP extensions: ds ext | ds ext on gd | ds ext off xdebug
     Ext { action: Option<String>, name: Option<String> },
-    /// MySQL tools.
+    /// Protect local credentials or move them between Windows accounts.
+    #[command(subcommand)]
+    Secrets(SecretsCmd),
+    /// Database backups, recovery and MySQL tools.
     #[command(subcommand)]
     Db(DbCmd),
     /// Share a site through ngrok.
@@ -126,19 +131,72 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum SecretsCmd {
+    /// Encrypt an existing plaintext secrets.json for the current Windows account.
+    Protect,
+    /// Write usr/secrets.transfer.json using a new transfer passphrase.
+    Export,
+    /// Read usr/secrets.transfer.json into an installation without secrets.json.
+    Import,
+}
+
+fn password_line(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        #[cfg(windows)]
+        return crate::winutil::hidden_input(|| read_line(prompt));
+        #[cfg(not(windows))]
+        return Err(anyhow!("Provide the passphrase through standard input."));
+    }
+    read_line("")
+}
+
+fn credentials(root: Option<PathBuf>, action: SecretsCmd) -> Result<()> {
+    let usr = root.unwrap_or_else(crate::paths::find_root).join("usr");
+    match action {
+        SecretsCmd::Protect => {
+            crate::secrets::Secrets::open(usr.join("secrets.json"))?.protect_local()?;
+            log("Encrypted local credentials for this Windows account.");
+        }
+        SecretsCmd::Export => {
+            let pass = password_line("New transfer passphrase (12 or more characters): ")?;
+            anyhow::ensure!(pass == password_line("Repeat passphrase: ")?, "Passphrases differ.");
+            crate::secrets::transfer::export(&usr, &pass)?;
+            log("Encrypted credentials saved to usr/secrets.transfer.json. Keep your passphrase separately.");
+        }
+        SecretsCmd::Import => {
+            crate::secrets::transfer::import(&usr, &password_line("Transfer passphrase: ")?)?;
+            log("Credentials imported. Restart Devstack to use them.");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum DbCmd {
-    Create { name: String },
+    Create {
+        name: String,
+    },
     List,
     /// Change the root password. Leave the password out to type it (keeps it out of the
     /// command history and the process list).
-    Password { new: Option<String> },
+    Password {
+        new: Option<String>,
+    },
     /// Tell devstack the root password the databases already have (nothing changes on the server).
     #[command(name = "known-password")]
-    KnownPassword { password: Option<String> },
+    KnownPassword {
+        password: Option<String>,
+    },
     Backup,
-    /// Load a backup back into MySQL: the newest finished one, or the folder given
+    /// Restore the newest backup for this data folder, or specify a folder for a legacy backup
     /// (a folder name inside backup\mysql, or a full path).
-    Restore { folder: Option<PathBuf> },
+    Restore {
+        /// Restore a PostgreSQL cluster. Stop the matching version first.
+        #[arg(long)]
+        postgresql: bool,
+        folder: Option<PathBuf>,
+    },
     Recover,
 }
 
@@ -181,6 +239,16 @@ pub fn run(args: Vec<String>) -> i32 {
             _ => 2,
         };
     }
+    // Import must also work before this account has usable local credentials.
+    if let Cmd::Secrets(action) = cli.cmd {
+        return match credentials(cli.root, action) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                1
+            }
+        };
+    }
     let app = match App::new(cli.root.clone()) {
         Ok(a) => a,
         Err(e) => {
@@ -199,7 +267,7 @@ pub fn run(args: Vec<String>) -> i32 {
 
 fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
     match cmd {
-        Cmd::Elevated { .. } => return Ok(2), // handled in run(), before App is created
+        Cmd::Elevated { .. } | Cmd::Secrets(_) => return Ok(2), // handled in run(), before App is created
         Cmd::Start { ids } => {
             if ids.is_empty() {
                 return Ok(if app.start_all(&log)?.is_empty() { 0 } else { 1 });
@@ -242,13 +310,24 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                     2 => format!("{},{}", ports[0], ports[1]),
                     n => format!("{}-{}", ports[0], ports[n - 1]),
                 };
-                log(&format!("  [{}] {:<11} {:<14} {:<34} {port}", if s.enabled(app) { "on " } else { "off" }, s.name(), st,
-                             v.map(|v| v.name).unwrap_or_else(|| "-".into())));
+                log(&format!(
+                    "  [{}] {:<11} {:<14} {:<34} {port}",
+                    if s.enabled(app) { "on " } else { "off" },
+                    s.name(),
+                    st,
+                    v.map(|v| v.name).unwrap_or_else(|| "-".into())
+                ));
             }
             for p in crate::services::extra_pools(app, &app.sites()) {
                 let st = if crate::services::extra_pool_running(app, &p.version.name) { "running" } else { "stopped" };
-                log(&format!("  [own] {:<11} {:<14} {:<34} {}  ({})", format!("PHP {}", p.version.number()), st, p.version.name,
-                             crate::services::port_range(&p.ports), p.sites.join(", ")));
+                log(&format!(
+                    "  [own] {:<11} {:<14} {:<34} {}  ({})",
+                    format!("PHP {}", p.version.number()),
+                    st,
+                    p.version.name,
+                    crate::services::port_range(&p.ports),
+                    p.sites.join(", ")
+                ));
             }
             if let Some(r) = share::running(app) {
                 log(&format!("  sharing {} at {}", r.site.unwrap_or_default(), r.url.unwrap_or_default()));
@@ -263,27 +342,46 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                 }
                 let on = |b: bool| if b { "yes" } else { "no" };
                 log(&format!("  projects folder: {}", app.paths().www.display()));
-                log(&format!("  using its versions: {}   using its databases: {}", on(crate::laragon::versions_on(app)), on(crate::laragon::data_on(app))));
+                log(&format!(
+                    "  using its versions: {}   using its databases: {}",
+                    on(crate::laragon::versions_on(app)),
+                    on(crate::laragon::data_on(app))
+                ));
                 for tool in ["php", "mysql", "nodejs", "python"] {
-                    let theirs: Vec<String> = app.versions(tool).into_iter().filter(|v| v.external).map(|v| v.name).collect();
+                    let theirs: Vec<String> =
+                        app.versions(tool).into_iter().filter(|v| v.external).map(|v| v.name).collect();
                     if !theirs.is_empty() {
                         log(&format!("  {tool}: {}", theirs.join(", ")));
                     }
                 }
                 if let Some(v) = app.active("mysql") {
-                    log(&format!("  MySQL data folder for {}: {}", v.name, crate::services::mysql_data_dir(app, &v).display()));
+                    log(&format!(
+                        "  MySQL data folder for {}: {}",
+                        v.name,
+                        crate::services::mysql_data_dir(app, &v).display()
+                    ));
                 }
             }
             Some("on") => {
-                let root = folder.or_else(|| crate::laragon::detect(app)).ok_or_else(|| anyhow!("No Laragon found. Use: ds laragon on <folder>"))?;
+                let root = folder
+                    .or_else(|| crate::laragon::detect(app))
+                    .ok_or_else(|| anyhow!("No Laragon found. Use: ds laragon on <folder>"))?;
                 crate::laragon::use_all(app, &root, &log)?;
             }
             Some("off") => crate::laragon::stop_using(app, &log)?,
-            Some(other) => return Err(anyhow!("Unknown action '{other}'. Use: ds laragon | ds laragon on [folder] | ds laragon off")),
+            Some(other) => {
+                return Err(anyhow!(
+                    "Unknown action '{other}'. Use: ds laragon | ds laragon on [folder] | ds laragon off"
+                ))
+            }
         },
         Cmd::Discover => {
             let n = packages::discover(app, &log)?;
-            log(&if n == 0 { "No new versions since the last check.".to_string() } else { format!("{n} new version(s) added; see ds packages.") });
+            log(&if n == 0 {
+                "No new versions since the last check.".to_string()
+            } else {
+                format!("{n} new version(s) added; see ds packages.")
+            });
         }
         Cmd::Project { action, name, tool, version } => match action.as_deref() {
             None => {
@@ -308,8 +406,14 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                 if !crate::core::PROJECT_TOOLS.contains(&t.as_str()) {
                     return Err(anyhow!("Projects can set: {}", crate::core::PROJECT_TOOLS.join(", ")));
                 }
-                let site = app.sites().into_iter().find(|s| s.name == n).ok_or_else(|| anyhow!("No project called {n} in www."))?;
-                let mut versions = site.versions;
+                let site = app
+                    .sites()
+                    .into_iter()
+                    .find(|s| s.name == n)
+                    .ok_or_else(|| anyhow!("No project called {n} in www."))?;
+                let original = crate::sites::SiteSettings::of(&site);
+                let mut edit = original.clone();
+                let versions = &mut edit.versions;
                 if v == "default" {
                     versions.remove(&t);
                 } else if app.versions(&t).iter().any(|x| x.name == v) {
@@ -317,19 +421,37 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                 } else {
                     return Err(anyhow!("{v} isn't installed. Run 'ds versions {t}'."));
                 }
-                app.save_project_versions(&n, &versions, &log)?;
+                app.save_site_if_current(&n, &edit, Some(&original), &log)?;
             }
             Some("root") => {
                 let (Some(n), Some(folder)) = (name, tool) else {
                     return Err(anyhow!("Use: ds project root <name> <folder|default>"));
                 };
-                crate::sites::set_docroot(app, &n, if folder == "default" { None } else { Some(folder.as_str()) })?;
-                app.reload(&log)?;
-                let site = app.sites().into_iter().find(|s| s.name == n).ok_or_else(|| anyhow!("No project called {n} in www."))?;
+                let site = app
+                    .sites()
+                    .into_iter()
+                    .find(|s| s.name == n)
+                    .ok_or_else(|| anyhow!("No project called {n} in www."))?;
+                let original = crate::sites::SiteSettings::of(&site);
+                let mut edit = original.clone();
+                edit.docroot = (folder != "default").then_some(folder);
+                app.save_site_if_current(&n, &edit, Some(&original), &log)?;
+                let site = app
+                    .sites()
+                    .into_iter()
+                    .find(|s| s.name == n)
+                    .ok_or_else(|| anyhow!("No project called {n} in www."))?;
                 log(&format!("{} is served from {}", site.host, site.docroot.display()));
             }
             Some(other) => return Err(anyhow!("Unknown action '{other}'. Use: ds project | use | set | root")),
         },
+        Cmd::Open { name } => {
+            let url = app.launch_site(&name, &log)?;
+            crate::winutil::open_url(&url)?;
+            if let Err(e) = app.record_open(&name) {
+                log(&format!("Couldn't update recent projects: {e:#}"));
+            }
+        }
         Cmd::Sites => {
             let (sites, skipped) = crate::sites::discover_all(app);
             for s in sites {
@@ -341,7 +463,13 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
             }
         }
         Cmd::Site { name, action, values, unset } => {
-            let site = app.sites().into_iter().find(|s| s.name == name || s.host == name).ok_or_else(|| anyhow!("No site called {name} in www."))?;
+            let site = app
+                .sites()
+                .into_iter()
+                .find(|s| s.name == name || s.host == name)
+                .ok_or_else(|| anyhow!("No site called {name} in www."))?;
+            let original = crate::sites::SiteSettings::of(&site);
+            let mut set = original.clone();
             match action.as_deref() {
                 None => {
                     log(&format!("{}: PHP {}", site.host, site.php.as_deref().unwrap_or("follows the main PHP")));
@@ -355,9 +483,8 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                 Some("php") => {
                     let v = values.first().ok_or_else(|| anyhow!("Use: ds site <name> php <version|default>"))?;
                     let pin = if v == "default" { None } else { Some(v.as_str()) };
-                    let mut set = crate::sites::SiteSettings::of(&site);
                     set.php = pin.map(str::to_string);
-                    app.save_site(&site.name, &set, &log)?;
+                    app.save_site_if_current(&site.name, &set, Some(&original), &log)?;
                 }
                 Some("env") => {
                     let mut env = site.env.clone();
@@ -365,23 +492,22 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                         env.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
                     }
                     for pair in &values {
-                        let (k, v) = pair.split_once('=').ok_or_else(|| anyhow!("Use NAME=value, e.g. APP_ENV=maktaba"))?;
+                        let (k, v) =
+                            pair.split_once('=').ok_or_else(|| anyhow!("Use NAME=value, e.g. APP_ENV=maktaba"))?;
                         env.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
                         env.push((k.to_string(), v.to_string()));
                     }
-                    let mut set = crate::sites::SiteSettings::of(&site);
                     set.env = env;
-                    app.save_site(&site.name, &set, &log)?;
+                    app.save_site_if_current(&site.name, &set, Some(&original), &log)?;
                 }
                 Some("port") => {
                     let v = values.first().ok_or_else(|| anyhow!("Use: ds site <name> port <number|none>"))?;
-                    let mut set = crate::sites::SiteSettings::of(&site);
                     set.port = if matches!(v.as_str(), "none" | "off" | "0") {
                         None
                     } else {
                         Some(v.parse().map_err(|_| anyhow!("{v} isn't a port number."))?)
                     };
-                    app.save_site(&site.name, &set, &log)?;
+                    app.save_site_if_current(&site.name, &set, Some(&original), &log)?;
                 }
                 Some(other) => return Err(anyhow!("Unknown action '{other}'. Use: ds site <name> | php | env | port")),
             }
@@ -478,27 +604,55 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
                         log(&format!("  {d}"));
                     }
                 }
-                DbCmd::Password { new } => t.change_root_password(&new.map_or_else(|| read_line("New root password: "), Ok)?, &log)?,
+                DbCmd::Password { new } => {
+                    t.change_root_password(&new.map_or_else(|| password_line("New root password: "), Ok)?, &log)?
+                }
                 DbCmd::KnownPassword { password } => {
-                    t.remember_root_password(&password.map_or_else(|| read_line("Root password: "), Ok)?, &log)?
+                    t.remember_root_password(&password.map_or_else(|| password_line("Root password: "), Ok)?, &log)?
                 }
                 DbCmd::Backup => database::auto_backup(app, &log, true)?,
-                DbCmd::Restore { folder } => {
+                DbCmd::Restore { folder, postgresql: true } => {
+                    let path = match folder {
+                        None => database::history::newest_postgres(app)?,
+                        Some(dir) => app.paths.backup.join("postgresql").join(dir),
+                    };
+                    let review = database::history::preview(app, &path)?;
+                    anyhow::ensure!(review.engine == "postgresql", "Choose a PostgreSQL backup");
+                    log(&review.preview());
+                    if confirm("Restore the entire PostgreSQL cluster?") {
+                        database::history::restore_confirmed(app, &review, &log)?;
+                    }
+                }
+                DbCmd::Restore { folder, postgresql: false } => {
                     let base = app.paths.backup.join("mysql");
+                    let automatic = folder.is_none();
                     let dir = match folder {
                         Some(f) if f.is_absolute() => f,
                         Some(f) => base.join(f),
-                        None => database::newest_backup(&base).ok_or_else(|| anyhow!("There is no finished backup in {}.", base.display()))?,
+                        None => t.newest_for_current()?.ok_or_else(|| anyhow!(
+                            "No verified backup for the current data folder in {}. For an older backup use 'ds db restore <folder>'.", base.display()
+                        ))?,
                     };
-                    if confirm(&format!("Load the backup in {} into MySQL? Databases with the same names are replaced.", dir.display())) {
+                    if automatic {
+                        let review = database::history::preview(app, &dir)?;
+                        log(&review.preview());
+                        if confirm("Restore these databases?") {
+                            database::history::restore_confirmed(app, &review, &log)?;
+                        }
+                    } else if confirm(&format!(
+                        "Load the backup in {} into MySQL? Databases with the same names are replaced.",
+                        dir.display()
+                    )) {
                         t.restore(&dir, &log)?;
                     }
                 }
                 DbCmd::Recover => {
                     if confirm("Move the current MySQL data folder aside and start with an empty one?") {
                         if let Some(newest) = t.recover(&log)? {
-                            if confirm(&format!("Restore the backup from {}?", newest.display())) {
-                                t.restore(&newest, &log)?;
+                            let review = database::history::preview(app, &newest)?;
+                            log(&review.preview());
+                            if confirm("Restore these databases?") {
+                                database::history::restore_confirmed(app, &review, &log)?;
                             }
                         }
                     }
@@ -506,7 +660,11 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
             }
         }
         Cmd::Share { site } => {
-            let s = app.sites().into_iter().find(|s| s.name == site || s.host == site).ok_or_else(|| anyhow!("No site named {site}"))?;
+            let s = app
+                .sites()
+                .into_iter()
+                .find(|s| s.name == site || s.host == site)
+                .ok_or_else(|| anyhow!("No site named {site}"))?;
             log(&share::start(app, &s, &log)?);
         }
         Cmd::Unshare => share::stop(app, &log)?,
@@ -521,14 +679,16 @@ fn dispatch(app: &App, cmd: Cmd) -> Result<i32> {
             "untrust" => {
                 ssl::untrust(&app.paths)?;
             }
-            "status" => log(&format!("HTTPS {}; CA trusted: {}", if app.settings.bool("ssl") { "on" } else { "off" },
-                                    ssl::is_trusted(&app.paths).unwrap_or(false))),
+            "status" => log(&format!(
+                "HTTPS {}; CA trusted: {}",
+                if app.settings.bool("ssl") { "on" } else { "off" },
+                ssl::is_trusted(&app.paths).unwrap_or(false)
+            )),
             _ => return Err(anyhow!("Use: ds ssl on|off|trust|untrust|status")),
         },
         Cmd::Lan { action } => match action.as_str() {
             "on" | "off" => {
-                app.settings.set("lan_access", serde_json::json!(action == "on"))?;
-                app.reload(&log)?;
+                app.set_lan(action == "on", &log)?;
                 log(if action == "on" {
                     "Sites are reachable from other devices on your network (Windows may ask to allow Apache/Nginx through the firewall)."
                 } else {
@@ -591,7 +751,10 @@ fn setup(app: &App, ids: &[String], pause_on_error: bool) -> Result<i32> {
         log("\nAll done. Open devstack and click Start All.");
         Ok(0)
     } else {
-        log(&format!("\nThese couldn't be downloaded: {}. You can add them later on the Install page.", failed.join(", ")));
+        log(&format!(
+            "\nThese couldn't be downloaded: {}. You can add them later on the Install page.",
+            failed.join(", ")
+        ));
         if pause_on_error {
             confirm("Press Enter to close");
         }

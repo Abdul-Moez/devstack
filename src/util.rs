@@ -41,18 +41,82 @@ pub fn file_name(p: &Path) -> String {
 }
 
 pub fn write_if_changed(path: &Path, text: &str) -> Result<bool> {
+    write_atomic(path, text, false)
+}
+
+/// Restrict the temporary file before it receives any secret bytes.
+pub fn write_private(path: &Path, text: &str) -> Result<bool> {
+    write_atomic(path, text, true)
+}
+
+use crate::winutil::restrict;
+
+fn write_atomic(path: &Path, text: &str, private: bool) -> Result<bool> {
+    if private && crate::winutil::is_link(path) {
+        bail!("Refusing to follow a link for {}", path.display());
+    }
     if let Ok(cur) = fs::read(path) {
         if cur == text.as_bytes() {
+            if private {
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.access_mode(0x00060000); // READ_CONTROL | WRITE_DAC for SetSecurityInfo
+                }
+                restrict(&options.open(path)?).with_context(|| format!("protecting {}", path.display()))?;
+            }
             return Ok(false);
         }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("{}.tmp", file_name(path)));
-    fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    // Each writer owns its temporary file. A failed replacement never touches the old file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{}.{}.{id}.tmp", file_name(path), std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(windows)]
+        if private {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x40000000 | 0x00040000); // GENERIC_WRITE | WRITE_DAC
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+        }
+    };
+    let written = if private { restrict(&file) } else { Ok(()) }
+        .and_then(|_| std::io::Write::write_all(&mut file, text.as_bytes()));
+    drop(file);
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    }
     Ok(true)
+}
+
+/// Serialize a read-modify-write cycle across processes. Lock a stable sibling
+/// because the data file itself is replaced at commit time. Closing releases the lock.
+pub fn write_lock(path: &Path) -> Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = path.with_file_name(format!("{}.lock", file_name(path)));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .with_context(|| format!("opening {}", lock.display()))?;
+    file.lock().with_context(|| format!("locking {}", lock.display()))?;
+    Ok(file)
 }
 
 /// Copy a folder tree (regular files and folders only).
@@ -234,8 +298,13 @@ pub fn run_stream(mut cmd: Command, log: crate::Log) -> Result<()> {
     let mut child = cmd.spawn().with_context(|| format!("couldn't run {:?}", cmd.get_program()))?;
     let (tx, rx) = mpsc::channel::<String>();
     let mut readers = Vec::new();
-    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-                 child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+    for pipe in [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let tx = tx.clone();
         readers.push(thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
@@ -270,9 +339,7 @@ pub fn parse_version(s: &str) -> Option<String> {
 }
 
 pub fn version_key(s: &str) -> Vec<u64> {
-    parse_version(s)
-        .map(|v| v.split('.').filter_map(|x| x.parse().ok()).collect())
-        .unwrap_or_default()
+    parse_version(s).map(|v| v.split('.').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default()
 }
 
 pub fn timestamp() -> String {
@@ -292,7 +359,8 @@ pub fn valid_name(name: &str) -> bool {
 /// Used for names that come from download sources (version strings, asset names).
 pub fn safe_file_name(name: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,119}$").unwrap()).is_match(name) && !name.contains("..")
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,119}$").unwrap()).is_match(name)
+        && !name.contains("..")
 }
 
 /// Environment for a child process: current env plus overrides. On Windows variable names
@@ -310,7 +378,11 @@ pub fn env_with(extra: &HashMap<String, String>) -> HashMap<String, String> {
 }
 
 pub fn path_sep() -> &'static str {
-    if IS_WIN { ";" } else { ":" }
+    if IS_WIN {
+        ";"
+    } else {
+        ":"
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {

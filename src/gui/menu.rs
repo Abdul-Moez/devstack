@@ -12,6 +12,8 @@ use crate::{packages, quickapp, share};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
     ShowWindow,
+    Launch(String),
+    Workspace(crate::core::launch::ProjectChange),
     StartAll,
     StopAll,
     Reload,
@@ -38,6 +40,9 @@ pub enum Action {
     ChangePw,
     CopyPw,
     BackupNow,
+    BackupHistory,
+    CredentialStorage(bool),
+    ReviewBackup(PathBuf),
     RecoverMysql,
     PathAdd,
     PathRemove,
@@ -87,6 +92,8 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SiteEdit {
     pub name: String,
+    #[serde(skip)]
+    pub original: Option<Box<crate::sites::SiteSettings>>,
     /// None = automatic; "." = the project folder; else a folder inside the project.
     pub docroot: Option<String>,
     pub versions: BTreeMap<String, String>,
@@ -119,8 +126,21 @@ fn item(label: impl Into<String>, a: Action) -> Node {
     Node::Item(label.into(), a)
 }
 
-const OTHER_VERSION_TOOLS: &[&str] = &["apache", "nginx", "postgresql", "mongodb", "redis", "memcached", "mailpit",
-                                       "nodejs", "python", "go", "composer", "git", "phpmyadmin"];
+const OTHER_VERSION_TOOLS: &[&str] = &[
+    "apache",
+    "nginx",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "memcached",
+    "mailpit",
+    "nodejs",
+    "python",
+    "go",
+    "composer",
+    "git",
+    "phpmyadmin",
+];
 
 fn version_menu(app: &App, tool: &str) -> Vec<Node> {
     let versions = app.versions(tool);
@@ -130,7 +150,9 @@ fn version_menu(app: &App, tool: &str) -> Vec<Node> {
     let active = app.active(tool).map(|v| v.name);
     let mut out: Vec<Node> = versions
         .iter()
-        .map(|v| Node::Check(v.name.clone(), Some(&v.name) == active.as_ref(), Action::Version(tool.into(), v.name.clone())))
+        .map(|v| {
+            Node::Check(v.name.clone(), Some(&v.name) == active.as_ref(), Action::Version(tool.into(), v.name.clone()))
+        })
         .collect();
     out.push(Node::Sep);
     out.push(item("Open folder", Action::OpenPath(app.versions_root(tool))));
@@ -169,8 +191,11 @@ pub fn quick_add_menu(catalogue: &[packages::Package]) -> Vec<Node> {
     }
     let mut out = vec![];
     for tool in tools {
-        let mut entries: Vec<Node> =
-            catalogue.iter().filter(|pk| pk.tool == tool).map(|pk| item(pk.label.clone(), Action::QuickAdd(pk.id.clone()))).collect();
+        let mut entries: Vec<Node> = catalogue
+            .iter()
+            .filter(|pk| pk.tool == tool)
+            .map(|pk| item(pk.label.clone(), Action::QuickAdd(pk.id.clone())))
+            .collect();
         if entries.len() == 1 {
             out.append(&mut entries);
         } else {
@@ -194,10 +219,15 @@ pub fn model(app: &App) -> Vec<Node> {
         share_menu.push(Node::Sep);
         share_menu.push(item(format!("Stop sharing {}", r.site.unwrap_or_default()), Action::StopShare));
     }
-    www.extend([Node::Sep, Node::Sub("Share".into(), share_menu), item("Open www folder", Action::OpenPath(p.www.clone())),
-                item("Site overrides (usr/sites.json)", Action::Edit(p.usr.join("sites.json")))]);
+    www.extend([
+        Node::Sep,
+        Node::Sub("Share".into(), share_menu),
+        item("Open www folder", Action::OpenPath(p.www.clone())),
+        item("Site overrides (usr/sites.json)", Action::Edit(p.usr.join("sites.json"))),
+    ]);
 
-    let mut qa: Vec<Node> = quickapp::recipes(app).iter().enumerate().map(|(i, r)| item(r.name.clone(), Action::QuickApp(i))).collect();
+    let mut qa: Vec<Node> =
+        quickapp::recipes(app).iter().enumerate().map(|(i, r)| item(r.name.clone(), Action::QuickApp(i))).collect();
     qa.extend([Node::Sep, item("Edit recipes (usr/quickapps.json)", Action::Edit(p.usr.join("quickapps.json")))]);
 
     let ssl_on = app.settings.bool("ssl");
@@ -266,7 +296,10 @@ pub fn model(app: &App) -> Vec<Node> {
     qadd.extend([Node::Sep, item("Edit package list (usr/packages.json)", Action::Edit(p.usr.join("packages.json")))]);
     let tools = vec![
         Node::Sub("Quick add".into(), qadd),
-        Node::Sub("PATH".into(), vec![item("Add devstack to PATH", Action::PathAdd), item("Remove devstack from PATH", Action::PathRemove)]),
+        Node::Sub(
+            "PATH".into(),
+            vec![item("Add devstack to PATH", Action::PathAdd), item("Remove devstack from PATH", Action::PathRemove)],
+        ),
         item("Terminal", Action::Terminal),
         item("Update cacert.pem now", Action::UpdateCacert),
         item("Doctor (check setup)", Action::Doctor),
@@ -280,7 +313,11 @@ pub fn model(app: &App) -> Vec<Node> {
         projects.push(Node::Sep);
     }
     for s in with_versions {
-        projects.push(Node::Check(s.name.clone(), chosen.as_deref() == Some(s.name.as_str()), Action::Project(Some(s.name.clone()))));
+        projects.push(Node::Check(
+            s.name.clone(),
+            chosen.as_deref() == Some(s.name.as_str()),
+            Action::Project(Some(s.name.clone())),
+        ));
     }
     projects.extend([Node::Sep, item("Set a project's versions…", Action::Page("sites".into()))]);
 
@@ -310,9 +347,12 @@ pub fn model(app: &App) -> Vec<Node> {
 
 /// Count entries (used by the tests and the smoke check).
 pub fn count(nodes: &[Node]) -> usize {
-    nodes.iter().map(|n| match n {
-        Node::Sub(_, kids) => 1 + count(kids),
-        Node::Sep => 0,
-        _ => 1,
-    }).sum()
+    nodes
+        .iter()
+        .map(|n| match n {
+            Node::Sub(_, kids) => 1 + count(kids),
+            Node::Sep => 0,
+            _ => 1,
+        })
+        .sum()
 }

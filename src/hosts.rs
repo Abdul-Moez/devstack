@@ -110,7 +110,11 @@ fn strip_blocks(text: &str) -> String {
             while kept.last().is_some_and(|l| l.trim().is_empty()) {
                 kept.pop();
             }
-            let end = lines[i + 1..].iter().map(|l| l.trim_end_matches('\r')).take_while(|l| !is_begin(l)).position(|l| l == END);
+            let end = lines[i + 1..]
+                .iter()
+                .map(|l| l.trim_end_matches('\r'))
+                .take_while(|l| !is_begin(l))
+                .position(|l| l == END);
             i += 1;
             match end {
                 Some(n) => i += n + 1,
@@ -172,7 +176,8 @@ pub fn sync(app: &App, hosts: &[String], log: Log) -> Result<bool> {
         let staged = app.paths().tmp.join("hosts.new");
         fs::write(&staged, &new)?;
         log("Updating the hosts file (Windows will ask for permission)…");
-        let code = winutil::run_elevated(&winutil::self_command(&["_elevated", "hosts", &staged.display().to_string()]))?;
+        let code =
+            winutil::run_elevated(&winutil::self_command(&["_elevated", "hosts", &staged.display().to_string()]))?;
         if code != 0 {
             bail!("Hosts file was not updated (permission denied or cancelled).");
         }

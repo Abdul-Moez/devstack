@@ -153,12 +153,13 @@ pub fn use_all(app: &App, root: &Path, log: Log) -> Result<()> {
     if !looks_like_laragon(root) {
         return Err(anyhow!("{} doesn't look like a Laragon folder (no laragon.exe).", root.display()));
     }
-    app.settings.put("laragon_dir", json!(root.display().to_string()));
-    app.settings.put("www_dir", json!(root.join("www").display().to_string()));
-    app.settings.put("laragon.versions", json!(true));
-    app.settings.put("laragon.data", json!(true));
-    app.settings.put("laragon.asked", json!(true));
-    app.settings.save()?;
+    app.settings.set_many(&[
+        ("laragon_dir".into(), json!(root.display().to_string())),
+        ("www_dir".into(), json!(root.join("www").display().to_string())),
+        ("laragon.versions".into(), json!(true)),
+        ("laragon.data".into(), json!(true)),
+        ("laragon.asked".into(), json!(true)),
+    ])?;
     app.paths().ensure()?;
     // With no MySQL choice saved yet, start with the one Laragon was using last, so the same
     // databases show up.
@@ -176,14 +177,13 @@ pub fn use_all(app: &App, root: &Path, log: Log) -> Result<()> {
 
 /// Stop using Laragon's folders (devstack's own www, versions and data folders again).
 pub fn stop_using(app: &App, log: Log) -> Result<()> {
+    let mut changes = vec![("laragon.versions".into(), json!(false)), ("laragon.data".into(), json!(false))];
     if let Some(r) = root(app) {
         if Path::new(&app.settings.str("www_dir")) == r.join("www") {
-            app.settings.put("www_dir", json!(""));
+            changes.push(("www_dir".into(), json!("")));
         }
     }
-    app.settings.put("laragon.versions", json!(false));
-    app.settings.put("laragon.data", json!(false));
-    app.settings.save()?;
+    app.settings.set_many(&changes)?;
     app.paths().ensure()?;
     log("No longer using Laragon's folders.");
     Ok(())

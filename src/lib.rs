@@ -19,6 +19,7 @@ pub mod packages;
 pub mod paths;
 pub mod procs;
 pub mod quickapp;
+pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod share;

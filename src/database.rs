@@ -1,11 +1,15 @@
 //! MySQL/MariaDB and PostgreSQL helpers: create databases, root password, backups, recovery.
 
+pub mod history;
+mod postgres_restore;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
-use serde_json::json;
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::core::App;
 use crate::error::service_err;
@@ -65,7 +69,13 @@ impl<'a> MySqlTools<'a> {
 
     /// One database per line (a name may contain spaces).
     pub fn databases(&self) -> Result<Vec<String>> {
-        Ok(self.sql("SHOW DATABASES")?.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        Ok(self
+            .sql("SHOW DATABASES")?
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     pub fn create_database(&self, name: &str) -> Result<()> {
@@ -83,11 +93,13 @@ impl<'a> MySqlTools<'a> {
         }
         // A quote is doubled (right in every SQL mode). A backslash is only an escape
         // character when NO_BACKSLASH_ESCAPES is off, so it is doubled only then.
-        let no_backslash = self.sql("SELECT @@SESSION.sql_mode").is_ok_and(|m| m.to_uppercase().contains("NO_BACKSLASH_ESCAPES"));
+        let no_backslash =
+            self.sql("SELECT @@SESSION.sql_mode").is_ok_and(|m| m.to_uppercase().contains("NO_BACKSLASH_ESCAPES"));
         let esc = if no_backslash { new.replace('\'', "''") } else { new.replace('\\', "\\\\").replace('\'', "''") };
         if let Err(e) = self.sql(&format!("ALTER USER 'root'@'localhost' IDENTIFIED BY '{esc}'; FLUSH PRIVILEGES;")) {
             // MySQL 5.6 has no ALTER USER ... IDENTIFIED BY.
-            if self.sql(&format!("SET PASSWORD FOR 'root'@'localhost' = PASSWORD('{esc}'); FLUSH PRIVILEGES;")).is_err() {
+            if self.sql(&format!("SET PASSWORD FOR 'root'@'localhost' = PASSWORD('{esc}'); FLUSH PRIVILEGES;")).is_err()
+            {
                 return Err(e);
             }
         }
@@ -119,28 +131,21 @@ impl<'a> MySqlTools<'a> {
     /// backup (`<timestamp>`) when every dump worked; only then are old backups pruned, so
     /// failed runs can never push good backups out. A run where some dumps failed keeps the
     /// good ones in `<timestamp>-incomplete` and returns an error naming the failed databases.
-    pub fn backup_all(&self, log: Log) -> Result<PathBuf> {
+    pub fn backup_all(&self, log: Log) -> Result<Option<PathBuf>> {
         self.require_running()?;
-        let dbs: Vec<String> = self.databases()?.into_iter().filter(|d| !SYSTEM_DBS.contains(&d.to_lowercase().as_str())).collect();
+        let dbs: Vec<String> =
+            self.databases()?.into_iter().filter(|d| !SYSTEM_DBS.contains(&d.to_lowercase().as_str())).collect();
         let root = self.app.paths.backup.join("mysql");
         if dbs.is_empty() {
             // Nothing to dump (a fresh data folder, right after Recover): no run is made, so
             // empty runs can never push real backups out, and Recover never offers one.
             log("No databases to back up yet.");
-            return Ok(root);
+            return Ok(None);
         }
-        let stamp = timestamp();
-        // Unfinished runs from a crash or a kill, older than a day, are of no use.
-        if let Ok(rd) = fs::read_dir(&root) {
-            for old in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.to_string_lossy().ends_with(".partial")) {
-                let stale = fs::metadata(&old).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 86_400);
-                if stale {
-                    let _ = fs::remove_dir_all(old);
-                }
-            }
-        }
-        let partial = root.join(format!("{stamp}.partial"));
-        fs::create_dir_all(&partial)?;
+        let version = self.version()?;
+        let source = Source::mysql(self.app, &version);
+        let (stamp, partial) = begin_run(&root)?;
+        let mut files = vec![];
         let mut used: Vec<String> = vec![];
         let mut failed: Vec<String> = vec![];
         for db in &dbs {
@@ -149,13 +154,22 @@ impl<'a> MySqlTools<'a> {
                 failed.push(db.clone()); // the run is incomplete without it
                 continue;
             }
-            let file = partial.join(format!("{}.sql", dump_file_stem(db, &mut used)));
-            let c = self.client(&["mysqldump", "mariadb-dump"], vec![
-                "--single-transaction".into(), "--routines".into(), "--triggers".into(), "--events".into(),
-                format!("--result-file={}", file.display()), "--databases".into(), db.clone(),
-            ])?;
+            let filename = format!("{}.sql", dump_file_stem(db, &mut used));
+            let file = partial.join(&filename);
+            let c = self.client(
+                &["mysqldump", "mariadb-dump"],
+                vec![
+                    "--single-transaction".into(),
+                    "--routines".into(),
+                    "--triggers".into(),
+                    "--events".into(),
+                    format!("--result-file={}", file.display()),
+                    "--databases".into(),
+                    db.clone(),
+                ],
+            )?;
             let ok = match run(c, Duration::from_secs(3600)) {
-                Ok(r) if r.ok() => true,
+                Ok(r) if r.ok() && valid_dump(&file) => true,
                 Ok(r) => {
                     log(&format!("Backup of {db} failed: {}", r.message()));
                     false
@@ -165,32 +179,45 @@ impl<'a> MySqlTools<'a> {
                     false
                 }
             };
-            if !ok {
+            if ok {
+                files.push(filename);
+            } else {
                 let _ = fs::remove_file(&file);
                 failed.push(db.clone());
             }
         }
+        let databases = if failed.is_empty() { dbs.clone() } else { Vec::new() };
+        let done = finish_run(&partial, &stamp, source.clone(), &version, files, databases, failed.is_empty())?;
         if failed.is_empty() {
-            let done = root.join(&stamp);
-            fs::rename(&partial, &done)?;
             log(&format!("Backed up {} database(s) to {}", dbs.len(), done.display()));
-            prune(&root, self.app.settings.u64("backup.keep", 5) as usize);
-            return Ok(done);
+            prune_runs(&root, self.app.settings.u64("backup.keep", 5) as usize, true, Some(&source));
+            return Ok(Some(done));
         }
-        let incomplete = root.join(format!("{stamp}-incomplete"));
-        let _ = fs::rename(&partial, &incomplete);
-        prune_incomplete(&root, 2);
+        prune_runs(&root, 2, false, Some(&source));
         Err(service_err(format!(
             "The backup is incomplete: {} failed. The databases that worked are in {}. Older backups were kept.",
             failed.join(", "),
-            incomplete.display()
+            done.display()
         )))
     }
 
     /// Load every .sql file in a backup folder. Tries them all, then fails if any failed.
     pub fn restore(&self, folder: &Path, log: Log) -> Result<()> {
         self.require_running()?;
-        let mut files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|e| e == "sql").unwrap_or(false)).collect();
+        let mut files: Vec<PathBuf> = if folder.join(MANIFEST).try_exists()? {
+            let m = inspect_run(folder, true).ok_or_else(|| service_err("The backup is incomplete or has changed."))?;
+            ensure!(matches!(m.source.engine.as_str(), "mysql" | "mariadb"), "This isn't a MySQL or MariaDB backup.");
+            verify_files(folder, &m)?;
+            m.files.into_iter().map(|f| folder.join(f)).collect()
+        } else {
+            fs::read_dir(folder)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+                .collect()
+        };
+        ensure!(files.iter().all(|f| valid_dump(f)), "The folder contains an empty or invalid dump.");
         files.sort();
         if files.is_empty() {
             return Err(service_err(format!("{} has no .sql files, so nothing was restored.", folder.display())));
@@ -237,14 +264,22 @@ impl<'a> MySqlTools<'a> {
             log(&format!("Moved the old data folder to {}", dest.display()));
         }
         self.app.start("mysql", log)?;
-        Ok(newest_backup(&self.app.paths.backup.join("mysql")))
+        self.newest_for_current()
+    }
+
+    /// Older backups have no source information. They remain available by explicit path.
+    pub fn newest_for_current(&self) -> Result<Option<PathBuf>> {
+        let source = Source::mysql(self.app, &self.version()?);
+        let root = self.app.paths.backup.join("mysql");
+        Ok(managed_runs(&root, true).into_iter().filter(|(_, m)| m.source == source).map(|(p, _)| p).max())
     }
 }
 
 /// A file name for a database's dump: the server's names may hold any character, so
 /// everything outside [A-Za-z0-9._-] becomes '_', with a number added on a clash.
 pub fn dump_file_stem(db: &str, used: &mut Vec<String>) -> String {
-    let mut base: String = db.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
+    let mut base: String =
+        db.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
     base = base.trim_start_matches('.').to_string();
     if base.is_empty() {
         base = "database".into();
@@ -259,19 +294,171 @@ pub fn dump_file_stem(db: &str, used: &mut Vec<String>) -> String {
     name
 }
 
-/// A finished backup run: a folder named by its timestamp only (not `.partial`, not
-/// `-incomplete`).
-fn complete_run(p: &Path) -> bool {
-    p.is_dir() && p.file_name().is_some_and(|n| {
-        let n = n.to_string_lossy();
-        !n.ends_with(".partial") && !n.ends_with("-incomplete")
-    })
+const MANIFEST: &str = "devstack-backup.json";
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+struct Source {
+    engine: String,
+    series: String,
+    data_dir: PathBuf,
 }
 
+impl Source {
+    fn new(app: &App, engine: &str, series: String, dir: PathBuf) -> Self {
+        // Keep local histories portable, but distinguish external Laragon data.
+        let data_dir = dir.strip_prefix(&app.paths.root).unwrap_or(&dir).to_owned();
+        Self { engine: engine.into(), series, data_dir }
+    }
+
+    fn key(&self) -> String {
+        format!("{} {} {}", self.engine, self.series, self.data_dir.display())
+    }
+
+    fn postgres(app: &App, v: &Version) -> Self {
+        Self::new(app, "postgresql", v.major().to_string(), crate::services::pg_data_dir(app, v))
+    }
+
+    fn mysql(app: &App, version: &Version) -> Self {
+        let engine = if crate::services::mysql_is_mariadb(version) { "mariadb" } else { "mysql" };
+        Self::new(app, engine, version.series(), mysql_data_dir(app, version))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    stamp: String,
+    source: Source,
+    version: String,
+    complete: bool,
+    files: Vec<String>,
+    #[serde(default)]
+    databases: Vec<String>,
+    #[serde(default)]
+    sha256: Vec<String>,
+}
+
+fn begin_run(root: &Path) -> Result<(String, PathBuf)> {
+    fs::create_dir_all(root)?;
+    let stamp = timestamp();
+    let partial = root.join(format!("{stamp}.partial"));
+    // Never merge a retry into an old directory or overwrite an existing run.
+    ensure!(
+        !root.join(&stamp).try_exists()? && !root.join(format!("{stamp}-incomplete")).try_exists()?,
+        "A backup already exists for {stamp}. Try again in a moment."
+    );
+    fs::create_dir(&partial)?;
+    Ok((stamp, partial))
+}
+
+fn finish_run(
+    partial: &Path,
+    stamp: &str,
+    source: Source,
+    version: &Version,
+    mut files: Vec<String>,
+    mut databases: Vec<String>,
+    complete: bool,
+) -> Result<PathBuf> {
+    files.sort();
+    databases.sort();
+    let sha256 = hashes(partial, &files)?;
+    let manifest =
+        Manifest { stamp: stamp.into(), source, version: version.name.clone(), complete, files, databases, sha256 };
+    let dest = partial.with_file_name(if complete { stamp.to_owned() } else { format!("{stamp}-incomplete") });
+    fs::write(partial.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::rename(partial, &dest)?;
+    Ok(dest)
+}
+
+fn hashes(root: &Path, files: &[String]) -> Result<Vec<String>> {
+    files.iter().map(|file| crate::packages::sha256_of(&root.join(file))).collect()
+}
+
+fn verify_files(path: &Path, manifest: &Manifest) -> Result<Vec<String>> {
+    let actual = hashes(path, &manifest.files)?;
+    ensure!(
+        manifest.sha256.is_empty() || manifest.sha256 == actual,
+        "Backup contents differ from the saved checksums. Restore cancelled."
+    );
+    Ok(actual)
+}
+
+fn valid_dump(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn valid_stamp(name: &str) -> bool {
+    name.len() == 15 && chrono::NaiveDateTime::parse_from_str(name, "%Y%m%d-%H%M%S").is_ok()
+}
+
+/// Reject links, subfolders, unexpected files, missing dumps and invalid manifests.
+/// Do not follow a path supplied by a manifest to decide what may be removed.
+fn inspect_run(path: &Path, complete: bool) -> Option<Manifest> {
+    let name = path.file_name()?.to_str()?;
+    let stamp = if complete { name } else { name.strip_suffix("-incomplete")? };
+    if !valid_stamp(stamp) || !fs::symlink_metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let mut files = vec![];
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let name = entry.file_name().into_string().ok()?;
+        if name != MANIFEST {
+            if !name.ends_with(".sql") || !valid_dump(&entry.path()) {
+                return None;
+            }
+            files.push(name);
+        }
+    }
+    files.sort();
+    let m: Manifest = serde_json::from_slice(&fs::read(path.join(MANIFEST)).ok()?).ok()?;
+    m.matches(stamp, complete, &files).then_some(m)
+}
+
+impl Manifest {
+    fn matches(&self, stamp: &str, complete: bool, files: &[String]) -> bool {
+        self.stamp == stamp
+            && self.complete == complete
+            && self.files == files
+            && (self.sha256.is_empty() || self.sha256.len() == files.len())
+            && (!complete || !files.is_empty())
+    }
+}
+
+fn managed_runs(folder: &Path, complete: bool) -> Vec<(PathBuf, Manifest)> {
+    let Ok(rd) = fs::read_dir(folder) else { return vec![] };
+    rd.flatten().filter_map(|e| inspect_run(&e.path(), complete).map(|m| (e.path(), m))).collect()
+}
+
+/// Also recognize old timestamped SQL-only folders for manual browsing. Never prune them.
 pub fn newest_backup(folder: &Path) -> Option<PathBuf> {
-    let mut runs: Vec<PathBuf> = fs::read_dir(folder).ok()?.flatten().map(|e| e.path()).filter(|p| complete_run(p)).collect();
-    runs.sort();
-    runs.pop()
+    fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if p.join(MANIFEST).try_exists().unwrap_or(true) {
+                return inspect_run(p, true).is_some();
+            }
+            if !p.file_name().and_then(|n| n.to_str()).is_some_and(valid_stamp)
+                || !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+            {
+                return false;
+            }
+            let Ok(mut entries) = fs::read_dir(p) else { return false };
+            let mut any = false;
+            let valid = entries.all(|e| {
+                e.is_ok_and(|e| {
+                    any = true;
+                    e.path().extension().is_some_and(|x| x == "sql") && valid_dump(&e.path())
+                })
+            });
+            valid && any
+        })
+        .max()
 }
 
 pub fn postgres_backup(app: &App, log: Log) -> Result<PathBuf> {
@@ -280,91 +467,194 @@ pub fn postgres_backup(app: &App, log: Log) -> Result<PathBuf> {
         return Err(service_err("Start PostgreSQL first."));
     }
     let v = svc.version(app).ok_or_else(|| service_err("PostgreSQL is not installed."))?;
-    let out = app.paths.backup.join("postgresql").join(timestamp());
-    fs::create_dir_all(&out)?;
-    let c = command(v.path.join("bin").join(exe("pg_dumpall")), [
-        "-h".to_string(), "127.0.0.1".into(), "-p".into(), svc.ports(app)[0].to_string(), "-U".into(), "postgres".into(),
-        "-f".into(), out.join("all.sql").display().to_string(),
-    ]);
-    let r = run(c, Duration::from_secs(3600));
-    match r {
-        Ok(r) if r.ok() => {}
-        Ok(r) => {
-            let _ = fs::remove_dir_all(&out);
-            return Err(service_err(r.message()));
-        }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&out);
-            return Err(e);
-        }
-    }
+    let root = app.paths.backup.join("postgresql");
+    let source = Source::postgres(app, &v);
+    let (stamp, partial) = begin_run(&root)?;
+    let c = command(
+        v.path.join("bin").join(exe("pg_dumpall")),
+        [
+            "--no-tablespaces".to_string(),
+            "--no-password".into(),
+            "-h".into(),
+            "127.0.0.1".into(),
+            "-p".into(),
+            svc.ports(app)[0].to_string(),
+            "-U".into(),
+            "postgres".into(),
+            "-f".into(),
+            partial.join("all.sql").display().to_string(),
+        ],
+    );
+    let result = run(c, Duration::from_secs(3600))?;
+    ensure!(result.ok(), "PostgreSQL backup failed: {}", result.message());
+    ensure!(valid_dump(&partial.join("all.sql")), "PostgreSQL produced no dump.");
+    let out = finish_run(&partial, &stamp, source.clone(), &v, vec!["all.sql".into()], vec![], true)?;
     log(&format!("PostgreSQL backed up to {}", out.display()));
-    prune(&app.paths.backup.join("postgresql"), app.settings.u64("backup.keep", 5) as usize);
+    prune_runs(&root, app.settings.u64("backup.keep", 5) as usize, true, Some(&source));
     Ok(out)
 }
 
-/// Keep the newest `keep` finished runs. Unfinished (`.partial`) and incomplete runs don't
-/// count and are never removed here.
+/// Retain each data source independently. Only delete the files we recorded.
+fn prune_runs(folder: &Path, keep: usize, complete: bool, source: Option<&Source>) {
+    let keep = if complete { keep.max(1) } else { keep };
+    let mut runs = managed_runs(folder, complete);
+    runs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut counts = std::collections::HashMap::new();
+    for (path, manifest) in runs {
+        if source.is_some_and(|s| s != &manifest.source) {
+            continue;
+        }
+        let count = counts.entry(manifest.source).or_insert(0);
+        *count += 1;
+        if *count <= keep {
+            continue;
+        }
+        if manifest.files.iter().all(|f| fs::remove_file(path.join(f)).is_ok()) {
+            let _ = fs::remove_file(path.join(MANIFEST));
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
 pub fn prune(folder: &Path, keep: usize) {
-    let Ok(rd) = fs::read_dir(folder) else { return };
-    let mut runs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| complete_run(p)).collect();
-    runs.sort();
-    runs.reverse();
-    for old in runs.into_iter().skip(keep.max(1)) {
-        let _ = fs::remove_dir_all(old);
-    }
+    prune_runs(folder, keep.max(1), true, None);
 }
 
-/// Keep only the newest `keep` incomplete runs.
 pub fn prune_incomplete(folder: &Path, keep: usize) {
-    let Ok(rd) = fs::read_dir(folder) else { return };
-    let mut runs: Vec<PathBuf> =
-        rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.to_string_lossy().ends_with("-incomplete")).collect();
-    runs.sort();
-    runs.reverse();
-    for old in runs.into_iter().skip(keep) {
-        let _ = fs::remove_dir_all(old);
-    }
+    prune_runs(folder, keep, false, None);
 }
 
-/// Back up running databases if the interval has passed (or `force`). After a failed
-/// scheduled run, the next try comes an hour later, not on the next 10-minute tick.
+/// The database page shows the successful dump for this specific data folder.
+pub fn last_mysql_backup(app: &App) -> Option<u64> {
+    let source = Source::mysql(app, &app.active("mysql")?);
+    app.state.value("backups")[source.key()]["success"].as_u64()
+}
+
+fn due(clock: &Value, now: u64, interval: u64) -> bool {
+    let elapsed = |name: &str, wait| clock[name].as_u64().is_none_or(|last| now.saturating_sub(last) >= wait);
+    elapsed("success", interval) && elapsed("failure", 3600)
+}
+
+fn record_attempt(state: &mut Value, key: &str, now: u64, result: &Result<Option<PathBuf>>) -> Result<()> {
+    ensure!(state["backups"].is_null() || state["backups"].is_object(), "Invalid backup history");
+    let clock = &mut state["backups"][key];
+    ensure!(clock.is_null() || clock.is_object(), "Invalid backup history for {key}");
+    clock["attempt"] = json!(now);
+    clock["outcome"] = json!(match result {
+        Ok(Some(_)) => "saved",
+        Ok(None) => "empty",
+        Err(_) => "failed",
+    });
+    match result {
+        Ok(Some(_)) => {
+            clock["success"] = json!(now);
+            clock["failure"] = Value::Null;
+            state["last_backup"] = json!(now);
+        }
+        Ok(None) => clock["failure"] = Value::Null,
+        Err(_) => {
+            clock["failure"] = json!(now);
+            state["last_backup_failed"] = json!(now);
+        }
+    }
+    Ok(())
+}
+
+/// Independent schedules prevent a successful or empty run on one server
+/// from delaying a backup of a different data folder.
 pub fn auto_backup(app: &App, log: Log, force: bool) -> Result<()> {
     if !force && !app.settings.bool("backup.enabled") {
         return Ok(());
     }
-    let hours = app.settings.u64("backup.interval_hours", 8);
-    let last = app.state.value("last_backup").as_u64().unwrap_or(0);
-    let failed_at = app.state.value("last_backup_failed").as_u64().unwrap_or(0);
-    let now = now_secs();
-    if !force && (now.saturating_sub(last) < hours * 3600 || now.saturating_sub(failed_at) < 3600) {
-        return Ok(());
-    }
-    let (mut did, mut worked) = (false, false);
-    let mut result = Ok(());
-    if app.svc("mysql").running(app) {
-        did = true;
-        match MySqlTools::new(app).backup_all(log) {
-            Ok(_) => worked = true,
-            Err(e) => result = Err(e),
+    // Keep the engine and data-folder selection stable while recording the run.
+    let _switch = crate::util::write_lock(&app.paths.tmp.join("version-switch"))?;
+    let _backup = crate::util::write_lock(&app.paths.tmp.join("backup"))?;
+    app.settings.load()?;
+    let interval = app.settings.u64("backup.interval_hours", 8).saturating_mul(3600);
+    let mut running = false;
+    let mut errors = Vec::new();
+    for id in ["mysql", "postgresql"] {
+        if !app.svc(id).running(app) {
+            continue;
+        }
+        running = true;
+        let Some(v) = app.active(id) else {
+            errors.push(format!("{id} has no active version"));
+            continue;
+        };
+        let source = if id == "mysql" { Source::mysql(app, &v) } else { Source::postgres(app, &v) };
+        let key = source.key();
+        if !force && !due(&app.state.value("backups")[&key], now_secs(), interval) {
+            continue;
+        }
+        let result =
+            if id == "mysql" { MySqlTools::new(app).backup_all(log) } else { postgres_backup(app, log).map(Some) };
+        if let Err(error) = app.state.update(|state| record_attempt(state, &key, now_secs(), &result)) {
+            errors.push(format!("{id}: couldn't record the backup attempt: {error:#}"));
+        }
+        if let Err(error) = result {
+            errors.push(format!("{id}: {error:#}"));
         }
     }
-    if app.svc("postgresql").running(app) {
-        did = true;
-        match postgres_backup(app, log) {
-            Ok(_) => worked = true,
-            Err(e) => result = result.and(Err(e)),
-        }
-    }
-    // One database's backup working counts as this interval's backup (the other is tried
-    // again next time): otherwise a failing PostgreSQL would have MySQL dumped, and its
-    // history pruned, every hour.
-    if worked {
-        app.state.put("last_backup", json!(now))?;
-    } else if result.is_err() {
-        app.state.put("last_backup_failed", json!(now))?;
-    } else if !did && force {
+    if !running && force {
         log("No database is running, nothing to back up.");
     }
-    result
+    if !errors.is_empty() {
+        return Err(service_err(errors.join("\n")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_requires_a_real_timestamp_and_matching_inventory() {
+        let stamp = "20261202-090000";
+        assert!(valid_stamp(stamp));
+        for name in [
+            "001-personal-archive",
+            "manual-notes",
+            "20261302-090000",
+            "20261202-090000.partial",
+            "20261202-090000-incomplete",
+        ] {
+            assert!(!valid_stamp(name), "{name}");
+        }
+        let mut m = Manifest {
+            stamp: stamp.into(),
+            complete: true,
+            version: "mysql-8.4.4".into(),
+            source: Source { engine: "mysql".into(), series: "8.4".into(), data_dir: "data/mysql-8.4".into() },
+            files: vec!["shop.sql".into()],
+            databases: vec![],
+            sha256: vec![],
+        };
+        assert!(m.matches(stamp, true, &["shop.sql".into()]));
+        assert!(!m.matches(stamp, false, &m.files));
+        assert!(!m.matches("20261203-090000", true, &m.files));
+        assert!(!m.matches(stamp, true, &["shop.sql".into(), "other.sql".into()]));
+        m.files.clear();
+        assert!(!m.matches(stamp, true, &[]));
+    }
+
+    #[test]
+    fn empty_backup_does_not_advance_success_or_delay_another_engine() {
+        let mut state = json!({});
+        record_attempt(&mut state, "mysql", 10, &Ok(None)).unwrap();
+        assert!(state["last_backup"].is_null());
+        assert_eq!(state["backups"]["mysql"]["outcome"], "empty");
+        assert!(due(&state["backups"]["mysql"], 20, 3600));
+        record_attempt(&mut state, "mysql", 30, &Ok(Some("dump".into()))).unwrap();
+        record_attempt(&mut state, "mysql", 40, &Ok(None)).unwrap();
+        assert_eq!(state["last_backup"], 30);
+        assert_eq!(state["backups"]["mysql"]["success"], 30);
+        assert_eq!(state["backups"]["mysql"]["attempt"], 40);
+        assert!(!due(&state["backups"]["mysql"], 50, 3600));
+        assert!(due(&state["backups"]["postgresql"], 50, 3600));
+        record_attempt(&mut state, "postgresql", 50, &Err(service_err("simulated failure"))).unwrap();
+        assert!(!due(&state["backups"]["postgresql"], 51, 3600));
+        assert!(due(&state["backups"]["postgresql"], 3650, 3600));
+    }
 }

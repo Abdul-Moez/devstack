@@ -138,7 +138,9 @@ pub fn recipes(app: &App) -> Vec<Recipe> {
 /// older PHP an installed Composer 2.2 LTS is used instead of the active Composer.
 pub fn composer_cmd(app: &App) -> Result<(String, String)> {
     let php = app.active("php").ok_or_else(|| anyhow::anyhow!("PHP is not installed (Install page)."))?;
-    let active = app.active("composer").ok_or_else(|| anyhow::anyhow!("Composer is not installed (Install page > Composer)."))?;
+    let active = app
+        .active("composer")
+        .ok_or_else(|| anyhow::anyhow!("Composer is not installed (Install page > Composer)."))?;
     let comp = if php.key() < vec![7, 2, 5] && active.key() >= vec![2, 3] {
         app.versions("composer").into_iter().find(|c| c.key() < vec![2, 3]).ok_or_else(|| {
             anyhow::anyhow!("PHP {} needs Composer 2.2 LTS: Install page > Composer > Composer 2.2 LTS.", php.number())
@@ -177,6 +179,10 @@ pub fn create(app: &App, recipe: &Recipe, name: &str, log: Log) -> Result<String
     if target.exists() {
         bail!("{} already exists.", target.display());
     }
+    let host = crate::sites::host_for(name, &app.hostname_template());
+    if !crate::sites::valid_host(&host) || app.sites().iter().any(|s| s.host == host || s.aliases.contains(&host)) {
+        bail!("The hostname {host:?} is invalid or already in use. Choose a different project name.");
+    }
     app.generate(log)?; // make sure php.ini (extensions, CA bundle) exists for the CLI
     log(&format!("Creating {} project '{name}'…", recipe.name));
     match recipe.kind.as_str() {
@@ -188,7 +194,10 @@ pub fn create(app: &App, recipe: &Recipe, name: &str, log: Log) -> Result<String
             let url = recipe.url.as_deref().unwrap_or_default();
             let file = app.paths.tmp.join("downloads").join(format!("quickapp-{name}.zip"));
             log(&format!("Downloading {url}"));
+            let checks = packages::Checks::for_download(app, url, None, log)?;
+            let _download = crate::util::write_lock(&file)?;
             packages::download(url, &file, None, &mut |_, _| {})?;
+            checks.verify(&file, log)?;
             let ex = app.paths.tmp.join("extract").join(format!("quickapp-{name}"));
             let _ = fs::remove_dir_all(&ex);
             extract_zip(&file, &ex)?;
@@ -228,7 +237,12 @@ pub fn create(app: &App, recipe: &Recipe, name: &str, log: Log) -> Result<String
         wp_config(app, &target, name)?;
     }
     app.reload(log)?;
-    let url = app.sites().into_iter().find(|s| s.name == name).map(|s| s.url()).unwrap_or_else(|| format!("http://localhost/{name}"));
+    let url = app
+        .sites()
+        .into_iter()
+        .find(|s| s.name == name)
+        .map(|s| s.url())
+        .ok_or_else(|| anyhow::anyhow!("The project was created but has no valid site. Check 'ds sites'."))?;
     if recipe.kind == "python" {
         start_dev_server(app, &target, log);
     }
@@ -264,13 +278,18 @@ fn python_project(app: &App, recipe: &Recipe, name: &str, target: &Path, log: Lo
     let vpy = venv_bin(&venv).join(exe("python"));
     if !recipe.pip.is_empty() {
         log(&format!("Installing {}…", recipe.pip.join(", ")));
-        let mut args: Vec<String> = vec!["-m".into(), "pip".into(), "install".into(), "--disable-pip-version-check".into()];
+        let mut args: Vec<String> =
+            vec!["-m".into(), "pip".into(), "install".into(), "--disable-pip-version-check".into()];
         args.extend(recipe.pip.iter().cloned());
         run_stream(in_project(command(&vpy, args), app, target, Some(&venv)), log)?;
     }
     for line in &recipe.commands {
         let line = line.replace("{name}", name);
-        let c = if cfg!(windows) { command("cmd.exe", ["/C", line.as_str()]) } else { command("sh", ["-c", line.as_str()]) };
+        let c = if cfg!(windows) {
+            command("cmd.exe", ["/C", line.as_str()])
+        } else {
+            command("sh", ["-c", line.as_str()])
+        };
         run_stream(in_project(c, app, target, Some(&venv)), log)?;
     }
     if recipe.flask {
@@ -280,16 +299,17 @@ fn python_project(app: &App, recipe: &Recipe, name: &str, target: &Path, log: Lo
     }
     let port = next_app_port(app)?;
     set_site_proxy(app, name, port)?;
-    let host = app.sites().into_iter().find(|s| s.name == name).map(|s| s.host).unwrap_or_default();
+    let site = app.sites().into_iter().find(|s| s.name == name).ok_or_else(|| anyhow::anyhow!("No site for {name}"))?;
+    let url = site.url();
     if recipe.django {
-        django_hosts(&target.join("config").join("settings.py"), &host)?;
+        django_hosts(app, &target.join("config").join("settings.py"), &site.host)?;
     }
     if let Some(run) = &recipe.run {
         fs::write(target.join("run.bat"), format!(
-            "@echo off\r\nrem Dev server for https://{host} (devstack forwards it to port {port})\r\ncd /d \"%~dp0\"\r\ncall .venv\\Scripts\\activate.bat\r\n{}\r\nif errorlevel 1 pause\r\n",
+            "@echo off\r\nrem Dev server for {url} (devstack forwards it to port {port})\r\ncd /d \"%~dp0\"\r\ncall .venv\\Scripts\\activate.bat\r\n{}\r\nif errorlevel 1 pause\r\n",
             run.replace("{port}", &port.to_string())
         ))?;
-        log(&format!("Dev server: run.bat in the project folder (port {port}). https://{host} forwards to it."));
+        log(&format!("Dev server: run.bat in the project folder (port {port}). {url} forwards to it."));
     }
     Ok(())
 }
@@ -315,9 +335,11 @@ fn set_site_proxy(app: &App, name: &str, port: u16) -> Result<()> {
 }
 
 /// Django only answers for hosts in ALLOWED_HOSTS and checks the origin of HTTPS form posts.
-fn django_hosts(settings: &Path, host: &str) -> Result<()> {
+fn django_hosts(app: &App, settings: &Path, host: &str) -> Result<()> {
     let Ok(text) = fs::read_to_string(settings) else { return Ok(()) };
-    let allowed = format!("ALLOWED_HOSTS = ['{host}', '.{host}', 'localhost', '127.0.0.1']\n\nCSRF_TRUSTED_ORIGINS = ['https://{host}', 'http://{host}']");
+    let secure = crate::sites::web_url(host, true, app.settings.port("https"));
+    let plain = crate::sites::web_url(host, false, app.settings.port("http"));
+    let allowed = format!("ALLOWED_HOSTS = ['{host}', '.{host}', 'localhost', '127.0.0.1']\n\nCSRF_TRUSTED_ORIGINS = ['{secure}', '{plain}']");
     fs::write(settings, text.replacen("ALLOWED_HOSTS = []", &allowed, 1))?;
     Ok(())
 }

@@ -90,7 +90,9 @@ pub fn set_running(running: bool) {
                 tray.running = Some(running);
                 let _ = tray.icon.set_icon(icon(running));
                 if !tray.exiting {
-                    let _ = tray.icon.set_tooltip(Some(format!("devstack: {}", if running { "running" } else { "stopped" })));
+                    let _ = tray
+                        .icon
+                        .set_tooltip(Some(format!("devstack: {}", if running { "running" } else { "stopped" })));
                 }
             }
         }

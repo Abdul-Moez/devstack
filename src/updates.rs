@@ -59,8 +59,12 @@ pub fn php_updates(app: &App, log: Log, install: bool) -> Result<Vec<String>> {
             notes.push(format!("PHP {latest} is available"));
             continue;
         }
-        let pkg = Package { id: format!("php-{series}"), label: format!("PHP {series}"), tool: "php".into(),
-                            source: json!({"type": "php", "series": series}) };
+        let pkg = Package {
+            id: format!("php-{series}"),
+            label: format!("PHP {series}"),
+            tool: "php".into(),
+            source: json!({"type": "php", "series": series}),
+        };
         let path = packages::install(app, &pkg, log)?;
         notes.push(format!("Added PHP {latest}"));
         if app.settings.bool("php.auto_switch") && active.as_ref().is_some_and(|a| &a.series() == series) {
